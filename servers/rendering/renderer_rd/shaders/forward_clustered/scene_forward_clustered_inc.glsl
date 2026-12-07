@@ -34,6 +34,16 @@ layout(push_constant, std430) uniform DrawCall {
 	uint sc_packed_2;
 	uint uc_packed_0;
 #endif
+#ifdef MODE_DEFERRED_RESOLVE
+	// Range of visibility buffer IDs owned by this resolve batch.
+	uint deferred_id_first;
+	uint deferred_id_count;
+	// Mesh surface layout, used to fetch vertex attributes manually (see DEFERRED_SURFACE_* below).
+	uint deferred_vertex_count;
+	uint deferred_surface_format;
+	// Screen-space rectangle covered by the batch in NDC (min.xy, max.xy).
+	vec4 deferred_rect;
+#endif
 }
 draw_call;
 
@@ -171,6 +181,30 @@ layout(constant_id = 2) const bool sc_emulate_point_size = false;
 #define VERTEX_INDEX gl_VertexIndex
 #define INSTANCE_INDEX gl_InstanceIndex
 
+#endif
+
+#ifdef MODE_DEFERRED_RESOLVE
+// Must match RenderForwardClustered::DeferredSurfaceFormat.
+#define DEFERRED_SURFACE_COMPRESSED (1 << 0)
+#define DEFERRED_SURFACE_HAS_NORMAL (1 << 1)
+#define DEFERRED_SURFACE_HAS_TANGENT (1 << 2)
+#define DEFERRED_SURFACE_HAS_COLOR (1 << 3)
+#define DEFERRED_SURFACE_HAS_UV (1 << 4)
+#define DEFERRED_SURFACE_HAS_UV2 (1 << 5)
+#define DEFERRED_SURFACE_HAS_CUSTOM0 (1 << 6) // 4 consecutive bits, one per custom channel.
+#define DEFERRED_SURFACE_CUSTOM_FORMAT_SHIFT 10 // 3 bits per custom channel (RSE::ArrayCustomFormat).
+#define DEFERRED_SURFACE_INDEX_16 (1 << 22)
+
+// The deferred texturing resolve runs the material in the fragment stage over a screen-space quad.
+// Built-ins that only exist in the geometry passes are replaced with reconstructed values,
+// and discarding is ignored as visibility (including alpha testing) was resolved in the visibility pass.
+#define FRAGMENT_FRONT_FACING deferred_front_facing
+#define FRAGMENT_COORD deferred_frag_coord
+#define DISCARD_FRAGMENT
+#else
+#define FRAGMENT_FRONT_FACING gl_FrontFacing
+#define FRAGMENT_COORD gl_FragCoord
+#define DISCARD_FRAGMENT discard
 #endif
 
 #define REFLECTION_MULTIPLIER 1.0
@@ -360,7 +394,8 @@ implementation_data_block;
 
 struct InstanceData {
 	mat3x4 transform;
-	vec4 compressed_aabb_position_pad; // Only .xyz is used. .w is padding.
+	vec3 compressed_aabb_position;
+	uint deferred_id_base; // First visibility buffer ID of this instance (deferred texturing only).
 	vec3 compressed_aabb_size_pad; // Only .xyz is used. .w is padding.
 	uint material_feedback_index; // Index into the material feedback buffer.
 	vec4 uv_scale;
@@ -469,7 +504,7 @@ struct VoxelGIData {
 	bool blend_ambient; // 4 - 92
 	uint mipmaps; // 4 - 96
 
-	vec3 pad; // 12 - 108
+	vec3 octree_size; // 12 - 108
 	float exposure_normalization; // 4 - 112
 };
 
@@ -529,5 +564,28 @@ layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;
+
+#ifdef MODE_DEFERRED_RESOLVE
+
+/* Set 2 also holds the mesh data and the visibility buffer when resolving deferred texturing. */
+
+layout(set = 2, binding = 1, std430) restrict readonly buffer DeferredIndices {
+	uint data[];
+}
+deferred_indices;
+
+layout(set = 2, binding = 2, std430) restrict readonly buffer DeferredVertices {
+	uint data[];
+}
+deferred_vertices;
+
+layout(set = 2, binding = 3, std430) restrict readonly buffer DeferredAttributes {
+	uint data[];
+}
+deferred_attributes;
+
+layout(set = 2, binding = 4) uniform utexture2D deferred_visibility_buffer;
+
+#endif
 
 /* Set 3 User Material */

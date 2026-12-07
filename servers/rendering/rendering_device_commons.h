@@ -1038,6 +1038,8 @@ public:
 		SUPPORTS_HDR_OUTPUT,
 		SUPPORTS_RASTERIZATION_RATE_MAP,
 		SUPPORTS_GPU_MAPPABLE_BUFFER,
+		// gl_PrimitiveID can be read in fragment shaders without a geometry shader stage (used by deferred texturing).
+		SUPPORTS_FRAGMENT_PRIMITIVE_ID,
 	};
 
 	enum SubgroupOperations {

@@ -68,6 +68,8 @@ private:
 
 	RID default_rd_storage_buffer;
 
+	bool mesh_buffers_as_storage = false;
+
 	/* Mesh */
 
 	RID mesh_default_rd_buffers[DEFAULT_RD_BUFFER_MAX];
@@ -276,6 +278,7 @@ private:
 	_FORCE_INLINE_ void _multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb);
 	_FORCE_INLINE_ void _multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, bool p_aabb);
 	_FORCE_INLINE_ void _multimesh_re_create_aabb(MultiMesh *multimesh, const float *p_data, int p_instances);
+	_FORCE_INLINE_ void _multimesh_create_indirect_command_buffer(MultiMesh *multimesh);
 
 	/* Skeleton */
 
@@ -511,6 +514,43 @@ public:
 			return s->lods[p_lod - 1].index_array;
 		}
 	}
+
+	// Raw buffers of a surface, for renderers that fetch vertex data manually (e.g. deferred texturing).
+	// They are only usable as storage buffers after set_mesh_buffers_as_storage(true).
+	_FORCE_INLINE_ RID mesh_surface_get_index_buffer(void *p_surface, uint32_t p_lod) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+
+		if (p_lod == 0) {
+			return s->index_buffer;
+		} else {
+			return s->lods[p_lod - 1].index_buffer;
+		}
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_is_index_16(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		// Must match mesh_add_surface().
+		return s->vertex_count <= 65536 && s->vertex_count > 0;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_vertex_buffer(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->vertex_buffer;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_attribute_buffer(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->attribute_buffer;
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_has_indices(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->index_count > 0;
+	}
+
+	// When enabled, vertex, attribute and index buffers of new surfaces can also be bound as storage buffers.
+	void set_mesh_buffers_as_storage(bool p_enable) { mesh_buffers_as_storage = p_enable; }
+	bool get_mesh_buffers_as_storage() const { return mesh_buffers_as_storage; }
 
 	_FORCE_INLINE_ void mesh_surface_get_vertex_arrays_and_format(void *p_surface, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, RID &r_vertex_array_rd, RD::VertexFormatID &r_vertex_format) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);

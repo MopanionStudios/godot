@@ -80,6 +80,12 @@ public:
 		uint32_t uniform_total_size = 0;
 		String uniforms;
 		String stage_globals[STAGE_MAX];
+		// Structs, textures, varyings (as plain variables with per-vertex copies), constants and functions of all stages,
+		// for evaluating the vertex and fragment stages together in a single shader stage (used by deferred texturing).
+		// Only generated when the shader uses DefaultIdentifierActions::deferred_globals_render_mode.
+		String deferred_globals;
+		// Only the texture uniforms of deferred_globals, so that other stages can declare the same material uniform set layout.
+		String deferred_uniforms;
 
 		HashMap<String, String> code;
 
@@ -104,10 +110,15 @@ public:
 		int texture_layout_set = 0;
 		String base_uniform_string;
 		String global_buffer_array_variable;
+		bool global_buffer_array_is_texture = false;
 		String instance_uniform_index_variable;
 		uint32_t base_varying_index = 0;
 		bool apply_luminance_multiplier = false;
 		bool check_multiview_samplers = false;
+		// Code emitted for `discard`.
+		String discard_code = "discard;";
+		// When the shader uses this render mode, GeneratedCode::deferred_globals is generated.
+		StringName deferred_globals_render_mode;
 	};
 
 private:
