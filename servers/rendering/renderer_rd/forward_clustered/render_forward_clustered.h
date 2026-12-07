@@ -54,6 +54,7 @@
 #define RB_TEX_NORMAL_ROUGHNESS_MSAA SNAME("normal_roughness_msaa")
 #define RB_TEX_VOXEL_GI SNAME("voxel_gi")
 #define RB_TEX_VOXEL_GI_MSAA SNAME("voxel_gi_msaa")
+#define RB_TEX_DEFERRED_VISIBILITY SNAME("deferred_visibility")
 
 namespace RendererSceneRenderImplementation {
 
@@ -80,6 +81,7 @@ class RenderForwardClustered : public RendererSceneRenderRD {
 		RENDER_LIST_MOTION, //used for opaque objects with motion
 		RENDER_LIST_ALPHA, //used for transparent objects
 		RENDER_LIST_SECONDARY, //used for shadows and other objects
+		RENDER_LIST_DEFERRED, //used for opaque objects with deferred texturing (visibility buffer)
 		RENDER_LIST_MAX
 	};
 
@@ -142,6 +144,12 @@ public:
 		RID get_voxelgi() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI); }
 		RID get_voxelgi(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI, p_layer, 0); }
 		RID get_voxelgi_msaa(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI_MSAA, p_layer, 0); }
+
+		// Deferred texturing: visibility buffer storing (visibility ID + 1, primitive ID) per pixel.
+		void ensure_deferred_visibility();
+		RID get_deferred_visibility() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_VISIBILITY); }
+		RID get_deferred_visibility_fb();
+		RID get_deferred_normal_roughness_fb(bool p_voxel_gi);
 
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
@@ -207,6 +215,7 @@ private:
 		PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI,
 		PASS_MODE_DEPTH_MATERIAL,
 		PASS_MODE_SDF,
+		PASS_MODE_DEFERRED_VISIBILITY,
 		PASS_MODE_MAX
 	};
 
@@ -345,7 +354,8 @@ private:
 
 		struct InstanceData {
 			float transform[12];
-			float compressed_aabb_position[4];
+			float compressed_aabb_position[3];
+			uint32_t deferred_id_base; // First visibility ID of this instance (deferred texturing only).
 			float compressed_aabb_size[3];
 			uint32_t material_feedback_index;
 			float uv_scale[4];
@@ -420,7 +430,7 @@ private:
 		uint32_t max_lightmaps;
 		RID lightmap_buffer;
 
-		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY") };
+		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_DEFERRED") };
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
 
 		LightmapCaptureData *lightmap_captures = nullptr;
@@ -436,6 +446,28 @@ private:
 		bool used_sss = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
+
+		// Deferred texturing: one batch per draw of RENDER_LIST_DEFERRED (an element and its repeats, or a multimesh).
+		// The instances drawn by a batch own the visibility IDs [id_first, id_first + id_count).
+		struct DeferredBatch {
+			uint32_t element_index = 0;
+			uint32_t id_first = 0;
+			uint32_t id_count = 0;
+		};
+		LocalVector<DeferredBatch> deferred_batches;
+
+		// Must match DrawCall in scene_forward_clustered_inc.glsl when MODE_DEFERRED_RESOLVE is defined.
+		struct DeferredResolvePushConstant {
+			uint32_t base_index;
+			uint32_t uv_offset;
+			uint32_t multimesh_motion_vectors_current_offset;
+			uint32_t multimesh_motion_vectors_previous_offset;
+			uint32_t id_first;
+			uint32_t id_count;
+			uint32_t vertex_count;
+			uint32_t surface_format;
+			float rect[4];
+		};
 
 		struct ShadowPass {
 			uint32_t element_from;
@@ -492,7 +524,20 @@ private:
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
 
 	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
-	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false);
+	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_using_deferred_texturing = false);
+
+	/* Deferred texturing (visibility buffer) */
+
+	enum DeferredResolvePass {
+		DEFERRED_RESOLVE_NORMAL_ROUGHNESS,
+		DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI,
+		DEFERRED_RESOLVE_COLOR,
+	};
+
+	bool deferred_texturing_supported = false;
+	bool _is_surface_deferred_eligible(const GeometryInstanceSurfaceDataCache *p_surface) const;
+	void _render_deferred_resolve(DeferredResolvePass p_pass, const RenderDataRD *p_render_data, RID p_framebuffer, RID p_render_pass_uniform_set, uint32_t p_color_pass_flags, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization, bool p_use_directional_soft_shadows, RID p_visibility_texture);
+	Rect2 _get_deferred_batch_rect(const RenderDataRD *p_render_data, const SceneState::DeferredBatch &p_batch, bool p_full_screen) const;
 
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
 
@@ -519,6 +564,7 @@ private:
 			FLAG_USES_PARTICLE_TRAILS = 65536,
 			FLAG_USES_MOTION_VECTOR = 131072,
 			FLAG_USES_STENCIL = 262144,
+			FLAG_USES_DEFERRED_TEXTURING = 524288,
 		};
 
 		union {

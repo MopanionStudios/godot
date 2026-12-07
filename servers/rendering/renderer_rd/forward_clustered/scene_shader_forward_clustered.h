@@ -48,6 +48,7 @@ public:
 		SHADER_GROUP_ADVANCED,
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
+		SHADER_GROUP_DEFERRED, // Deferred texturing (visibility buffer), compiled on demand.
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -63,6 +64,20 @@ public:
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL = 7;
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_SDF = 8;
 		constexpr static uint16_t SHADER_VERSION_COLOR_PASS = 9;
+		// Deferred texturing versions come after the depth passes (with and without ubershader) and color passes.
+		constexpr static uint16_t SHADER_VERSION_DEFERRED_BASE = SHADER_VERSION_COLOR_PASS * 2 + 32;
+		constexpr static uint16_t SHADER_VERSION_DEFERRED_VISIBILITY = SHADER_VERSION_DEFERRED_BASE + 0;
+		constexpr static uint16_t SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS = SHADER_VERSION_DEFERRED_BASE + 1;
+		constexpr static uint16_t SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI = SHADER_VERSION_DEFERRED_BASE + 2;
+		constexpr static uint16_t SHADER_VERSION_DEFERRED_RESOLVE_COLOR = SHADER_VERSION_DEFERRED_BASE + 3; // + ShaderDeferredColorFlags.
+		constexpr static uint16_t SHADER_VERSION_MAX = SHADER_VERSION_DEFERRED_RESOLVE_COLOR + 8;
+	};
+
+	enum ShaderDeferredColorFlags {
+		SHADER_DEFERRED_COLOR_FLAG_SEPARATE_SPECULAR = 1 << 0,
+		SHADER_DEFERRED_COLOR_FLAG_LIGHTMAP = 1 << 1,
+		SHADER_DEFERRED_COLOR_FLAG_MOTION_VECTORS = 1 << 2,
+		SHADER_DEFERRED_COLOR_FLAG_COUNT = 1 << 3,
 	};
 
 	enum ShaderColorPassFlags {
@@ -85,6 +100,10 @@ public:
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW,
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW,
 		PIPELINE_VERSION_COLOR_PASS,
+		PIPELINE_VERSION_DEFERRED_VISIBILITY,
+		PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS,
+		PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI,
+		PIPELINE_VERSION_DEFERRED_RESOLVE_COLOR, // Uses color pass flags (separate specular, lightmap and motion vectors).
 		PIPELINE_VERSION_MAX
 	};
 
@@ -222,7 +241,7 @@ public:
 
 		RID version;
 
-		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_MAX;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
@@ -271,6 +290,10 @@ public:
 		bool uses_world_coordinates = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_z_clip_scale = false;
+		bool uses_vertex_lighting = false;
+		bool writes_depth = false;
+		// `render_mode deferred_texturing` was requested and the material can use it (see set_code()).
+		bool uses_deferred_texturing = false;
 		RSE::CullMode cull_mode = RSE::CULL_MODE_DISABLED;
 
 		bool stencil_enabled = false;
@@ -350,6 +373,7 @@ public:
 	ShaderCompiler compiler;
 	bool emulate_point_size = false;
 	bool depth_prepass_enabled = false;
+	bool force_vertex_shading = false;
 
 	RID default_shader;
 	RID default_material;
@@ -387,6 +411,8 @@ public:
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	void enable_multiview_shader_group();
 	void enable_advanced_shader_group(bool p_needs_multiview = false);
+	void enable_deferred_shader_group();
+	bool is_deferred_shader_group_enabled() const;
 	bool is_multiview_shader_group_enabled() const;
 	bool is_advanced_shader_group_enabled(bool p_multiview) const;
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);

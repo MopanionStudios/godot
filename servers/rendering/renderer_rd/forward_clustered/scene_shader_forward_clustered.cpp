@@ -83,6 +83,10 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
 	uses_z_clip_scale = false;
+	uses_vertex_lighting = false;
+	writes_depth = false;
+	uses_deferred_texturing = false;
+	bool deferred_texturing_requested = false;
 
 	int depth_drawi = DEPTH_DRAW_OPAQUE;
 
@@ -121,6 +125,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
 	actions.render_mode_flags["world_vertex_coords"] = &uses_world_coordinates;
+	actions.render_mode_flags["vertex_lighting"] = &uses_vertex_lighting;
+	actions.render_mode_flags["deferred_texturing"] = &deferred_texturing_requested;
 
 	actions.usage_flag_pointers["ALPHA"] = &uses_alpha;
 	actions.usage_flag_pointers["ALPHA_SCISSOR_THRESHOLD"] = &uses_alpha_clip;
@@ -138,6 +144,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["NORMAL"] = &uses_normal;
 	actions.usage_flag_pointers["NORMAL_MAP"] = &uses_normal_map;
 	actions.usage_flag_pointers["BENT_NORMAL_MAP"] = &uses_bent_normal_map;
+
+	actions.usage_flag_pointers["DEPTH"] = &writes_depth;
 
 	actions.usage_flag_pointers["POINT_SIZE"] = &uses_point_size;
 	actions.usage_flag_pointers["POINT_COORD"] = &uses_point_size;
@@ -214,6 +222,45 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	stencil_compare = StencilCompare(stencil_comparei);
 	stencil_reference = stencil_referencei;
 
+	// If any form of Alpha Antialiasing is enabled, set the blend mode to alpha to coverage.
+	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) {
+		blend_mode = BLEND_MODE_ALPHA_TO_COVERAGE;
+	}
+
+	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+
+	if (deferred_texturing_requested) {
+		// Deferred texturing renders the material into a visibility buffer first, then shades the visible pixels.
+		// Only opaque materials that don't need features of the regular geometry passes can use it.
+		String reason;
+		if (uses_alpha_pass()) {
+			reason = "it is not opaque (alpha, blending, screen textures or depth test/draw modes)";
+		} else if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) {
+			reason = "it uses alpha antialiasing";
+		} else if (uses_point_size) {
+			reason = "it uses POINT_SIZE";
+		} else if (writes_depth) {
+			reason = "it writes to DEPTH";
+		} else if (uses_particle_trails) {
+			reason = "it uses particle trails";
+		} else if (uses_vertex_lighting || SceneShaderForwardClustered::singleton->force_vertex_shading) {
+			reason = "it uses vertex lighting";
+		} else if (stencil_enabled) {
+			reason = "it uses stencil modes";
+		} else if (wireframe) {
+			reason = "it uses wireframe";
+		}
+
+		if (reason.is_empty()) {
+			uses_deferred_texturing = true;
+			gen_code.defines.push_back("#define DEFERRED_TEXTURING_ENABLED\n");
+			gen_code.code["DEFERRED_GLOBALS"] = gen_code.deferred_globals;
+			gen_code.code["DEFERRED_UNIFORMS"] = gen_code.deferred_uniforms;
+		} else {
+			WARN_PRINT(vformat("Shader%s uses render_mode deferred_texturing, but %s. It will be rendered with regular forward shading instead.", path.is_empty() ? String() : " '" + path + "'", reason));
+		}
+	}
+
 #if 0
 	print_line("**compiling shader:");
 	print_line("**defines:\n");
@@ -238,13 +285,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	texture_uniforms = gen_code.texture_uniforms;
 
 	pipeline_hash_map.clear_pipelines();
-
-	// If any form of Alpha Antialiasing is enabled, set the blend mode to alpha to coverage.
-	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) {
-		blend_mode = BLEND_MODE_ALPHA_TO_COVERAGE;
-	}
-
-	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
 }
 
 bool SceneShaderForwardClustered::ShaderData::is_animated() const {
@@ -320,6 +360,29 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 			}
 
 			return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + shader_flags;
+		} break;
+		case PIPELINE_VERSION_DEFERRED_VISIBILITY:
+			return ShaderVersion::SHADER_VERSION_DEFERRED_VISIBILITY;
+		case PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS:
+			return ShaderVersion::SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS;
+		case PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI:
+			return ShaderVersion::SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI;
+		case PIPELINE_VERSION_DEFERRED_RESOLVE_COLOR: {
+			int shader_flags = 0;
+
+			if (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR) {
+				shader_flags |= SHADER_DEFERRED_COLOR_FLAG_SEPARATE_SPECULAR;
+			}
+
+			if (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_LIGHTMAP) {
+				shader_flags |= SHADER_DEFERRED_COLOR_FLAG_LIGHTMAP;
+			}
+
+			if (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) {
+				shader_flags |= SHADER_DEFERRED_COLOR_FLAG_MOTION_VECTORS;
+			}
+
+			return ShaderVersion::SHADER_VERSION_DEFERRED_RESOLVE_COLOR + shader_flags;
 		} break;
 		default: {
 			DEV_ASSERT(false && "Unknown pipeline version.");
@@ -428,6 +491,17 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	raster_state.cull_mode = p_pipeline_key.cull_mode;
 	raster_state.wireframe = wireframe || p_pipeline_key.wireframe;
 
+	const bool deferred_resolve = p_pipeline_key.version == PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS ||
+			p_pipeline_key.version == PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI ||
+			p_pipeline_key.version == PIPELINE_VERSION_DEFERRED_RESOLVE_COLOR;
+	if (deferred_resolve) {
+		// The resolve draws screen-space quads over the visibility buffer, without depth testing.
+		primitive_rd = RD::RENDER_PRIMITIVE_TRIANGLES;
+		raster_state.cull_mode = RD::POLYGON_CULL_DISABLED;
+		raster_state.wireframe = false;
+		depth_stencil_state = RD::PipelineDepthStencilState();
+	}
+
 	RD::PipelineMultisampleState multisample_state;
 	multisample_state.sample_count = RD::get_singleton()->framebuffer_format_get_texture_samples(p_pipeline_key.framebuffer_format_id, 0);
 
@@ -470,6 +544,19 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_MATERIAL:
 				// Writes to normal and roughness in opaque way.
 				blend_state = RD::PipelineColorBlendState::create_disabled(5);
+				break;
+			case PIPELINE_VERSION_DEFERRED_VISIBILITY:
+				// Visibility ID, tested against and writing to the depth of the depth pre-pass.
+				blend_state = RD::PipelineColorBlendState::create_disabled(1);
+				break;
+			case PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS:
+				blend_state = blend_state_depth_normal_roughness;
+				break;
+			case PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI:
+				blend_state = blend_state_depth_normal_roughness_giprobe;
+				break;
+			case PIPELINE_VERSION_DEFERRED_RESOLVE_COLOR:
+				blend_state = blend_state_color_opaque;
 				break;
 			case PIPELINE_VERSION_DEPTH_PASS:
 			case PIPELINE_VERSION_DEPTH_PASS_DP:
@@ -690,6 +777,29 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 			shader_versions.push_back(ShaderRD::VariantDefine(group, version, false));
 		}
 
+		// Deferred texturing (visibility buffer) variants. These are stubs for materials that don't use it.
+		DEV_ASSERT(shader_versions.size() == ShaderVersion::SHADER_VERSION_DEFERRED_BASE);
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_DEFERRED, "\n#define MODE_RENDER_DEPTH\n#define MODE_DEFERRED_VISIBILITY\n", false)); // SHADER_VERSION_DEFERRED_VISIBILITY
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_DEFERRED, "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_DEFERRED_RESOLVE\n", false)); // SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_DEFERRED, "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_DEFERRED_RESOLVE\n", false)); // SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI
+
+		Vector<String> deferred_color_flags = {
+			"\n#define MODE_SEPARATE_SPECULAR\n", // SHADER_DEFERRED_COLOR_FLAG_SEPARATE_SPECULAR
+			"\n#define USE_LIGHTMAP\n", // SHADER_DEFERRED_COLOR_FLAG_LIGHTMAP
+			"\n#define MOTION_VECTORS\n", // SHADER_DEFERRED_COLOR_FLAG_MOTION_VECTORS
+		};
+
+		for (int i = 0; i < SHADER_DEFERRED_COLOR_FLAG_COUNT; i++) {
+			String version = "\n#define MODE_DEFERRED_RESOLVE\n";
+			for (int j = 0; (1 << j) < SHADER_DEFERRED_COLOR_FLAG_COUNT; j++) {
+				if ((1 << j) & i) {
+					version += deferred_color_flags[j];
+				}
+			}
+			shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_DEFERRED, version, false)); // SHADER_VERSION_DEFERRED_RESOLVE_COLOR + i
+		}
+		DEV_ASSERT(shader_versions.size() == ShaderVersion::SHADER_VERSION_MAX);
+
 		Vector<uint64_t> dynamic_buffers;
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardClustered::RENDER_PASS_UNIFORM_SET, 2));
 		shader.initialize(shader_versions, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
@@ -747,8 +857,9 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.renames["IN_SHADOW_PASS"] = "bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)";
 		actions.renames["VIEWPORT_SIZE"] = "read_viewport_size";
 
-		actions.renames["FRAGCOORD"] = "gl_FragCoord";
-		actions.renames["FRONT_FACING"] = "gl_FrontFacing";
+		// These are reconstructed by the deferred texturing resolve (see scene_forward_clustered_inc.glsl).
+		actions.renames["FRAGCOORD"] = "FRAGMENT_COORD";
+		actions.renames["FRONT_FACING"] = "FRAGMENT_FRONT_FACING";
 		actions.renames["NORMAL_MAP"] = "normal_map";
 		actions.renames["NORMAL_MAP_DEPTH"] = "normal_map_depth";
 		actions.renames["BENT_NORMAL_MAP"] = "bent_normal_map";
@@ -902,7 +1013,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.render_mode_defines["shadow_to_opacity"] = "#define USE_SHADOW_TO_OPACITY\n";
 		actions.render_mode_defines["unshaded"] = "#define MODE_UNSHADED\n";
 
-		bool force_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
+		force_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
 		if (!force_vertex_shading) {
 			// If forcing vertex shading, this will be defined already.
 			actions.render_mode_defines["vertex_lighting"] = "#define USE_VERTEX_LIGHTING\n";
@@ -924,6 +1035,10 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.instance_uniform_index_variable = "instances.data[instance_index_interp].instance_uniforms_ofs";
 
 		actions.check_multiview_samplers = true;
+
+		// Deferred texturing ignores discard in the resolve, as visibility was already determined.
+		actions.discard_code = "DISCARD_FRAGMENT;";
+		actions.deferred_globals_render_mode = "deferred_texturing";
 
 		compiler.initialize(actions);
 	}
@@ -1045,6 +1160,14 @@ void SceneShaderForwardClustered::enable_advanced_shader_group(bool p_needs_mult
 		shader.enable_group(SHADER_GROUP_ADVANCED_MULTIVIEW);
 	}
 	shader.enable_group(SHADER_GROUP_ADVANCED);
+}
+
+void SceneShaderForwardClustered::enable_deferred_shader_group() {
+	shader.enable_group(SHADER_GROUP_DEFERRED);
+}
+
+bool SceneShaderForwardClustered::is_deferred_shader_group_enabled() const {
+	return shader.is_group_enabled(SHADER_GROUP_DEFERRED);
 }
 
 bool SceneShaderForwardClustered::is_multiview_shader_group_enabled() const {
