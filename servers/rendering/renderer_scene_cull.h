@@ -40,6 +40,7 @@
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
 #include "servers/rendering/instance_uniforms.h"
+#include "servers/rendering/renderer_scene_gpu_occlusion_cull.h"
 #include "servers/rendering/renderer_scene_occlusion_cull.h"
 #include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/rendering_method.h"
@@ -134,6 +135,7 @@ public:
 	/* VISIBILITY NOTIFIER API */
 
 	RendererSceneOcclusionCull *dummy_occlusion_culling = nullptr;
+	RendererSceneGPUOcclusionCull *gpu_occlusion_culling = nullptr;
 
 	/* SCENARIO API */
 
