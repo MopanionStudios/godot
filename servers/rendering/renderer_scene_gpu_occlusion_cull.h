@@ -66,13 +66,32 @@ public:
 			Vector2 position;
 		};
 		LocalVector<ProjectedCell> projected_cells;
+		// Farthest distance of the surfaces of each quad between four cells, negative when the quad can't be used.
+		LocalVector<float> quad_distances;
 
+		struct ReprojectData {
+			const RendererSceneRender::GPUOcclusionDepth *depth = nullptr;
+			Projection inv_gpu_projection;
+			Transform3D to_view; // From the view space of the depth to the view space of the camera.
+			Projection cam_projection;
+			bool cam_orthogonal = false;
+			real_t z_near = 0.0;
+			Size2i size;
+			float parallax_tolerance_squared = 0.0f;
+			int band_rows = 1;
+
+			// Projects a point in view space to the buffer, in cells from the bottom left.
+			Vector2 project(const Vector3 &p_view) const;
+		};
+
+		void _project_cells(uint32_t p_row, const ReprojectData *p_data);
+		void _prepare_quads(uint32_t p_row, const ReprojectData *p_data);
+		void _rasterize_band(uint32_t p_band, const ReprojectData *p_data);
 		static bool _is_planar(const ProjectedCell &p_c00, const ProjectedCell &p_c10, const ProjectedCell &p_c01, const ProjectedCell &p_c11);
-		void _rasterize_triangle(const Vector2 &p_a, const Vector2 &p_b, const Vector2 &p_c, float p_distance);
+		void _rasterize_triangle(const Vector2 &p_a, const Vector2 &p_b, const Vector2 &p_c, float p_distance, int p_min_row, int p_max_row);
 
 	public:
 		bool has_occluders = false;
-		float pixels_per_cell = 1.0f;
 
 		void clear_occluders();
 		// Fills the buffer with the depth read back from the GPU, reprojected to the camera.
@@ -90,10 +109,15 @@ public:
 	// Neighboring cells with larger depth differences are still considered to belong to the same surface when their
 	// depths are consistent with a plane (such as the ground, or walls seen at a grazing angle), up to this tolerance.
 	static constexpr float PLANE_TOLERANCE = 0.5f;
-	// Elsewhere, neighboring cells are still joined if the nearer surface moved by less than this many pixels relative
-	// to the farther one in the view since the depth was rendered (not at all when the camera only rotated). This is
-	// how much of what was hidden behind the nearer surface can come into view a few frames late, if anything was.
-	static constexpr float PARALLAX_TOLERANCE_PIXELS = 2.0f;
+	// Elsewhere, neighboring cells are still joined if the nearer surface moved relative to the farther one in the view
+	// by less than this fraction of the height of the view since the depth was rendered (not at all when the camera
+	// only rotated). This is how much of what was hidden behind the nearer surface can come into view a few frames
+	// late, if anything was: about 5 pixels at 1080p.
+	static constexpr float PARALLAX_TOLERANCE = 0.005f;
+	// Most rows of the buffer (and of the grid the depth is reduced to): 128×72 cells at 16:9.
+	static constexpr int MAX_ROWS = 72;
+	// Buffers with fewer cells are reprojected on the rendering thread only.
+	static constexpr int MIN_CELLS_FOR_THREADS = 4096;
 	// Depth read back more than this many frames ago is not used anymore.
 	static constexpr uint64_t MAX_DEPTH_AGE = 8;
 
