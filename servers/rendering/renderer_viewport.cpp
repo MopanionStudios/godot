@@ -39,6 +39,7 @@
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_scene_gpu_occlusion_cull.h"
 #include "servers/rendering/renderer_scene_occlusion_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_method.h"
@@ -316,8 +317,8 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 #ifndef _3D_DISABLED
 	RENDER_TIMESTAMP("> Render 3D Scene");
 
-	if (p_viewport->use_occlusion_culling) {
-		if (p_viewport->occlusion_buffer_dirty) {
+	if (p_viewport->occlusion_buffer_dirty && (p_viewport->use_occlusion_culling || p_viewport->use_gpu_occlusion_culling)) {
+		if (p_viewport->use_occlusion_culling) {
 			float aspect = p_viewport->size.aspect();
 			int max_size = occlusion_rays_per_thread * WorkerThreadPool::get_singleton()->get_thread_count();
 
@@ -327,8 +328,11 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 			float height = Math::sqrt(max_size / aspect);
 			Size2i new_size = Size2i(height * aspect, height);
 			RendererSceneOcclusionCull::get_singleton()->buffer_set_size(p_viewport->self, new_size);
-			p_viewport->occlusion_buffer_dirty = false;
 		}
+		if (p_viewport->use_gpu_occlusion_culling) {
+			RendererSceneGPUOcclusionCull::get_singleton()->buffer_set_size(p_viewport->self, RendererSceneGPUOcclusionCull::get_buffer_size_for_viewport(p_viewport->size));
+		}
+		p_viewport->occlusion_buffer_dirty = false;
 	}
 
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
@@ -1263,8 +1267,14 @@ RID RendererViewport::viewport_get_occluder_debug_texture(RID p_viewport) const 
 	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, RID());
 
-	if (viewport->use_occlusion_culling && viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS) {
-		return RendererSceneOcclusionCull::get_singleton()->buffer_get_debug_texture(p_viewport);
+	if (viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS) {
+		if (viewport->use_gpu_occlusion_culling) {
+			// Includes the baked occluders, if any.
+			return RendererSceneGPUOcclusionCull::get_singleton()->buffer_get_debug_texture(p_viewport);
+		}
+		if (viewport->use_occlusion_culling) {
+			return RendererSceneOcclusionCull::get_singleton()->buffer_get_debug_texture(p_viewport);
+		}
 	}
 	return RID();
 }
@@ -1548,6 +1558,24 @@ void RendererViewport::viewport_set_use_occlusion_culling(RID p_viewport, bool p
 	viewport->occlusion_buffer_dirty = true;
 }
 
+void RendererViewport::viewport_set_use_gpu_occlusion_culling(RID p_viewport, bool p_use_gpu_occlusion_culling) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+
+	if (viewport->use_gpu_occlusion_culling == p_use_gpu_occlusion_culling) {
+		return;
+	}
+	viewport->use_gpu_occlusion_culling = p_use_gpu_occlusion_culling;
+
+	if (viewport->use_gpu_occlusion_culling) {
+		RendererSceneGPUOcclusionCull::get_singleton()->add_buffer(p_viewport);
+	} else {
+		RendererSceneGPUOcclusionCull::get_singleton()->remove_buffer(p_viewport);
+	}
+
+	viewport->occlusion_buffer_dirty = true;
+}
+
 void RendererViewport::viewport_set_occlusion_rays_per_thread(int p_rays_per_thread) {
 	if (occlusion_rays_per_thread == p_rays_per_thread) {
 		return;
@@ -1708,6 +1736,9 @@ bool RendererViewport::free(RID p_rid) {
 
 		if (viewport->use_occlusion_culling) {
 			RendererSceneOcclusionCull::get_singleton()->remove_buffer(p_rid);
+		}
+		if (viewport->use_gpu_occlusion_culling) {
+			RendererSceneGPUOcclusionCull::get_singleton()->remove_buffer(p_rid);
 		}
 
 		if (_viewport_requires_motion_vectors(viewport)) {

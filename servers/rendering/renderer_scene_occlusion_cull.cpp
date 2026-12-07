@@ -163,6 +163,23 @@ void RendererSceneOcclusionCull::HZBuffer::update_mips() {
 	}
 }
 
+void RendererSceneOcclusionCull::HZBuffer::combine_occluders(const HZBuffer &p_other) {
+	if (sizes.is_empty() || p_other.sizes.is_empty()) {
+		return;
+	}
+
+	const Size2i size = sizes[0];
+	const Size2i other_size = p_other.sizes[0];
+	for (int y = 0; y < size.y; y++) {
+		const int other_y = MIN(other_size.y - 1, (y * other_size.y) / size.y);
+		for (int x = 0; x < size.x; x++) {
+			const int other_x = MIN(other_size.x - 1, (x * other_size.x) / size.x);
+			float &depth = mips[0][y * size.x + x];
+			depth = MIN(depth, p_other.mips[0][other_y * other_size.x + other_x]);
+		}
+	}
+}
+
 RID RendererSceneOcclusionCull::HZBuffer::get_debug_texture() {
 	if (sizes.is_empty() || sizes[0] == Size2i()) {
 		return RID();

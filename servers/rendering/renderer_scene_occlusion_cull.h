@@ -169,6 +169,11 @@ public:
 
 		void update_mips();
 
+		// Lowers the depth of the first level to the depth of the other buffer where it is nearer, so that the
+		// occluders of both buffers are used. The buffers don't need to have the same size.
+		void combine_occluders(const HZBuffer &p_other);
+		void set_debug_texture_range(float p_range) { debug_tex_range = p_range; }
+
 		// Thin wrapper around _is_occluded(),
 		// allowing occlusion timers to delay the disappearance
 		// of objects to prevent flickering when using jittering.

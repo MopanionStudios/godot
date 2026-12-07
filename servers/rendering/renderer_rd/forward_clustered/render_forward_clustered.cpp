@@ -2358,6 +2358,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
+		if (_needs_gpu_occlusion(p_render_data)) {
+			// The depth of all opaque geometry is complete: reduce it to occluders for the next frames.
+			RENDER_TIMESTAMP("GPU Occlusion Depth");
+			if (use_msaa && !ce_post_opaque_resolved_depth) {
+				resolve_effects->resolve_depth(rb->get_depth_msaa(0), rb->get_depth_texture(0), rb->get_internal_size(), texture_multisamples[msaa]);
+			}
+			_process_gpu_occlusion(p_render_data);
+		}
+
 		RENDER_TIMESTAMP("Process Post Opaque Compositor Effects");
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE, p_render_data);
 	}

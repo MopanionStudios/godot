@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/shaders/scene_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/shader_include_db.h"
@@ -1512,6 +1513,46 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	_render_scene(&render_data, clear_color);
 }
 
+void RendererSceneRenderRD::gpu_occlusion_request(const Ref<RenderSceneBuffers> &p_render_buffers, const Size2i &p_size) {
+	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
+	ERR_FAIL_COND(rb.is_null());
+
+	Ref<RendererRD::GPUOcclusionBuffers> buffers;
+	if (rb->has_custom_data(RB_SCOPE_GPU_OCCLUSION)) {
+		buffers = rb->get_custom_data(RB_SCOPE_GPU_OCCLUSION);
+	} else {
+		buffers.instantiate();
+		rb->set_custom_data(RB_SCOPE_GPU_OCCLUSION, buffers);
+	}
+	buffers->requested_size = p_size;
+}
+
+const RendererSceneRender::GPUOcclusionDepth *RendererSceneRenderRD::gpu_occlusion_get_depth(const Ref<RenderSceneBuffers> &p_render_buffers) const {
+	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
+	if (rb.is_null() || !rb->has_custom_data(RB_SCOPE_GPU_OCCLUSION)) {
+		return nullptr;
+	}
+	Ref<RendererRD::GPUOcclusionBuffers> buffers = rb->get_custom_data(RB_SCOPE_GPU_OCCLUSION);
+	return buffers->has_depth ? &buffers->depth : nullptr;
+}
+
+bool RendererSceneRenderRD::_needs_gpu_occlusion(RenderDataRD *p_render_data) const {
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	if (rb.is_null() || p_render_data->reflection_probe.is_valid() || p_render_data->scene_data->view_count != 1 || !rb->has_custom_data(RB_SCOPE_GPU_OCCLUSION)) {
+		return false;
+	}
+	Ref<RendererRD::GPUOcclusionBuffers> buffers = rb->get_custom_data(RB_SCOPE_GPU_OCCLUSION);
+	return buffers->requested_size != Size2i();
+}
+
+void RendererSceneRenderRD::_process_gpu_occlusion(RenderDataRD *p_render_data) {
+	if (!_needs_gpu_occlusion(p_render_data)) {
+		return;
+	}
+	const RenderSceneDataRD *scene_data = p_render_data->scene_data;
+	gpu_occlusion->process(p_render_data->render_buffers, scene_data->cam_transform, scene_data->get_cam_projection(), scene_data->cam_orthogonal, RSG::rasterizer->get_frame_number());
+}
+
 void RendererSceneRenderRD::render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) {
 	_render_material(p_cam_transform, p_cam_projection, p_cam_orthogonal, p_instances, p_framebuffer, p_region, 1.0);
 }
@@ -1890,6 +1931,7 @@ void RendererSceneRenderRD::init() {
 	mfx_spatial = memnew(RendererRD::MFXSpatialEffect);
 #endif
 	resolve_effects = memnew(RendererRD::Resolve(!can_use_storage));
+	gpu_occlusion = memnew(RendererRD::GPUOcclusion);
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
@@ -1908,6 +1950,7 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 #endif
 
 	memdelete(resolve_effects);
+	memdelete(gpu_occlusion);
 
 	if (sky.sky_scene_state.uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(sky.sky_scene_state.uniform_set)) {
 		RD::get_singleton()->free_rid(sky.sky_scene_state.uniform_set);

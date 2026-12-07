@@ -2807,6 +2807,19 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	// For now just cull on the first camera
 	RendererSceneOcclusionCull::get_singleton()->buffer_update(p_viewport, camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal);
 
+	if (gpu_occlusion_culling->buffer_get_ptr(p_viewport) != nullptr) {
+		if (!scene_render->gpu_occlusion_is_supported()) {
+			WARN_PRINT_ONCE("GPU occlusion culling is only supported by the Forward+ renderer.");
+		} else if (camera_data.view_count > 1) {
+			WARN_PRINT_ONCE("GPU occlusion culling is not supported with multiple views (XR).");
+		} else {
+			// Use the depth of a previous frame as occluders, and ask for the depth of this frame.
+			const RendererSceneRender::GPUOcclusionDepth *depth = scene_render->gpu_occlusion_get_depth(p_render_buffers);
+			gpu_occlusion_culling->buffer_update(p_viewport, depth, RSG::rasterizer->get_frame_number(), camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal, RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport));
+			scene_render->gpu_occlusion_request(p_render_buffers, gpu_occlusion_culling->buffer_get_ptr(p_viewport)->get_occlusion_buffer_size());
+		}
+	}
+
 	_render_scene(&camera_data, p_render_buffers, environment, camera->attributes, compositor, camera->visible_layers, p_scenario, p_viewport, p_shadow_atlas, RID(), -1, p_screen_mesh_lod_threshold, p_window_output_max_value, true, r_render_info);
 #endif
 }
@@ -3457,6 +3470,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		cull_data.visible_layers = p_visible_layers;
 		cull_data.render_reflection_probe = render_reflection_probe;
 		cull_data.occlusion_buffer = RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport);
+		RendererSceneGPUOcclusionCull::GPUHZBuffer *gpu_occlusion_buffer = gpu_occlusion_culling->buffer_get_ptr(p_viewport);
+		if (gpu_occlusion_buffer != nullptr && gpu_occlusion_buffer->has_occluders) {
+			// Already combined with the occluders of the other buffer, if any.
+			cull_data.occlusion_buffer = gpu_occlusion_buffer;
+		}
 		cull_data.camera_matrix = &p_camera_data->main_projection;
 		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
 #ifdef DEBUG_CULL_TIME
@@ -4546,6 +4564,7 @@ RendererSceneCull::RendererSceneCull() {
 	RendererSceneOcclusionCull::HZBuffer::occlusion_jitter_enabled = GLOBAL_GET("rendering/occlusion_culling/jitter_projection");
 
 	dummy_occlusion_culling = memnew(RendererSceneOcclusionCull);
+	gpu_occlusion_culling = memnew(RendererSceneGPUOcclusionCull);
 
 	light_culler = memnew(RenderingLightCuller);
 
@@ -4572,6 +4591,7 @@ RendererSceneCull::~RendererSceneCull() {
 	scene_cull_result_threads.clear();
 
 	memdelete(dummy_occlusion_culling);
+	memdelete(gpu_occlusion_culling);
 
 	if (light_culler) {
 		memdelete(light_culler);

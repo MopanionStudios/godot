@@ -860,6 +860,10 @@ public:
 	virtual void mesh_generate_pipelines(RID p_mesh, bool p_background_compilation) override;
 	virtual uint32_t get_pipeline_compilations(RSE::PipelineSource p_source) override;
 
+	/* GPU OCCLUSION CULLING */
+
+	virtual bool gpu_occlusion_is_supported() const override { return true; }
+
 	/* SHADER LIBRARY */
 
 	virtual void enable_features(BitField<FeatureBits> p_feature_bits) override;
