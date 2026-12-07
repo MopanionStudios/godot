@@ -330,7 +330,7 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 			RendererSceneOcclusionCull::get_singleton()->buffer_set_size(p_viewport->self, new_size);
 		}
 		if (p_viewport->use_gpu_occlusion_culling) {
-			RendererSceneGPUOcclusionCull::get_singleton()->buffer_set_size(p_viewport->self, RendererSceneGPUOcclusionCull::get_buffer_size_for_viewport(p_viewport->size));
+			RendererSceneGPUOcclusionCull::get_singleton()->buffer_set_viewport_size(p_viewport->self, p_viewport->size);
 		}
 		p_viewport->occlusion_buffer_dirty = false;
 	}

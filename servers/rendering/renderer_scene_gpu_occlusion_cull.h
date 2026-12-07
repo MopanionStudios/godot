@@ -40,8 +40,9 @@
 // depth of each cell, and reads it back asynchronously. Before culling, the most recent grid is reprojected to the
 // current camera into a hierarchical depth buffer, which is then tested like the one built from baked occluders.
 //
-// The reprojection is conservative: cells are joined into quads only when their depths are continuous, so that the
-// gaps behind silhouettes stay empty, and empty areas never hide anything. Parts of the scene that were not visible
+// The reprojection is conservative: cells are joined into quads only when their depths are continuous or consistent
+// with a plane, or when the camera didn't move enough to reveal what is behind the silhouettes between them, and
+// empty areas never hide anything. Parts of the scene that were not visible
 // in the previous frames therefore can't be culled. Occluders that moved since the depth was rendered (a few frames
 // ago, because the read back is asynchronous) can hide objects for those frames.
 class RendererSceneGPUOcclusionCull {
@@ -50,17 +51,28 @@ class RendererSceneGPUOcclusionCull {
 public:
 	class GPUHZBuffer : public RendererSceneOcclusionCull::HZBuffer {
 		struct ProjectedCell {
-			Vector2 position; // In cells of the buffer, from the bottom left.
-			float distance = 0.0f; // From the camera; negative when the cell can't be used.
-			float nearest_depth = 0.0f; // Depths when rendered, for the continuity test.
+			bool valid = false;
+			// Points along the center of the cell, in the view space of the current camera: origin + view depth * direction.
+			Vector3 origin;
+			Vector3 direction;
+			// Depth range of the cell when rendered.
+			float nearest_depth = 0.0f;
 			float farthest_depth = 0.0f;
+			// Depth parameter that varies linearly on planes in screen space (inverse depth, or depth when orthogonal):
+			// its value at the center of the cell, and the range it spans.
+			float center = 0.0f;
+			float spread = 0.0f;
+			// Center of the cell at its center depth, projected to the current camera, in cells of the buffer from the bottom left.
+			Vector2 position;
 		};
 		LocalVector<ProjectedCell> projected_cells;
 
+		static bool _is_planar(const ProjectedCell &p_c00, const ProjectedCell &p_c10, const ProjectedCell &p_c01, const ProjectedCell &p_c11);
 		void _rasterize_triangle(const Vector2 &p_a, const Vector2 &p_b, const Vector2 &p_c, float p_distance);
 
 	public:
 		bool has_occluders = false;
+		float pixels_per_cell = 1.0f;
 
 		void clear_occluders();
 		// Fills the buffer with the depth read back from the GPU, reprojected to the camera.
@@ -75,6 +87,13 @@ public:
 
 	// Relative depth difference up to which neighboring cells are considered to belong to the same surface.
 	static constexpr float CONTINUITY_TOLERANCE = 0.1f;
+	// Neighboring cells with larger depth differences are still considered to belong to the same surface when their
+	// depths are consistent with a plane (such as the ground, or walls seen at a grazing angle), up to this tolerance.
+	static constexpr float PLANE_TOLERANCE = 0.5f;
+	// Elsewhere, neighboring cells are still joined if the nearer surface moved by less than this many pixels relative
+	// to the farther one in the view since the depth was rendered (not at all when the camera only rotated). This is
+	// how much of what was hidden behind the nearer surface can come into view a few frames late, if anything was.
+	static constexpr float PARALLAX_TOLERANCE_PIXELS = 2.0f;
 	// Depth read back more than this many frames ago is not used anymore.
 	static constexpr uint64_t MAX_DEPTH_AGE = 8;
 
@@ -82,7 +101,7 @@ public:
 
 	void add_buffer(RID p_buffer);
 	void remove_buffer(RID p_buffer);
-	void buffer_set_size(RID p_buffer, const Size2i &p_size);
+	void buffer_set_viewport_size(RID p_buffer, const Size2i &p_viewport_size);
 	GPUHZBuffer *buffer_get_ptr(RID p_buffer);
 	RID buffer_get_debug_texture(RID p_buffer);
 

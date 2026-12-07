@@ -34,7 +34,7 @@ RendererSceneGPUOcclusionCull *RendererSceneGPUOcclusionCull::singleton = nullpt
 
 // Depth the GPU writes for cells where any pixel has no geometry.
 static constexpr float NO_DEPTH_THRESHOLD = 1e29f;
-// The distance of each quad is increased by this ratio, on top of its depth range, to stay conservative.
+// The distance of each quad is increased by this ratio, to stay conservative despite the limited precision.
 static constexpr float DISTANCE_MARGIN = 1.02f;
 
 void RendererSceneGPUOcclusionCull::GPUHZBuffer::clear_occluders() {
@@ -80,6 +80,32 @@ void RendererSceneGPUOcclusionCull::GPUHZBuffer::_rasterize_triangle(const Vecto
 	}
 }
 
+bool RendererSceneGPUOcclusionCull::GPUHZBuffer::_is_planar(const ProjectedCell &p_c00, const ProjectedCell &p_c10, const ProjectedCell &p_c01, const ProjectedCell &p_c11) {
+	// On a plane, the depth parameter is an affine function of the screen position. Its gradient is estimated from the
+	// centers of the cells. Each cell must then span the range the gradient gives, which isn't the case at silhouettes:
+	// there, the cells on either side of the edge span little, and the cells across it span much more.
+	const float gradient_x = ((p_c10.center - p_c00.center) + (p_c11.center - p_c01.center)) * 0.5f;
+	const float gradient_y = ((p_c01.center - p_c00.center) + (p_c11.center - p_c10.center)) * 0.5f;
+	const float expected_spread = Math::abs(gradient_x) + Math::abs(gradient_y);
+	const float epsilon = 1e-3f * MAX(MAX(p_c00.center, p_c10.center), MAX(p_c01.center, p_c11.center));
+
+	const float twist = Math::abs((p_c00.center + p_c11.center) - (p_c10.center + p_c01.center));
+	if (twist > expected_spread * PLANE_TOLERANCE * 0.5f + epsilon) {
+		return false;
+	}
+
+	// The depth is sampled at pixel centers, so cells span a bit less than the gradient gives.
+	const float min_spread = expected_spread * (1.0f - PLANE_TOLERANCE) * 0.8f - epsilon;
+	const float max_spread = expected_spread * (1.0f + PLANE_TOLERANCE) + epsilon;
+	const ProjectedCell *cells[4] = { &p_c00, &p_c10, &p_c01, &p_c11 };
+	for (const ProjectedCell *cell : cells) {
+		if (cell->spread < min_spread || cell->spread > max_spread) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void RendererSceneGPUOcclusionCull::GPUHZBuffer::reproject(const RendererSceneRender::GPUOcclusionDepth &p_depth, const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal) {
 	clear_occluders();
 	if (sizes.is_empty() || p_depth.size.x < 2 || p_depth.size.y < 2) {
@@ -90,53 +116,71 @@ void RendererSceneGPUOcclusionCull::GPUHZBuffer::reproject(const RendererSceneRe
 	const Size2i size = sizes[0];
 	ERR_FAIL_COND(p_depth.depths.size() != uint32_t(source_size.x * source_size.y * 2));
 
-	// Project the center of every cell, at the farthest depth of its pixels, to the current camera.
 	projected_cells.resize(source_size.x * source_size.y);
 	const Projection inv_gpu_projection = p_depth.gpu_projection.inverse();
 	const Transform3D to_view = p_cam_transform.affine_inverse() * p_depth.cam_transform;
 	const real_t z_near = p_cam_projection.get_z_near();
 	const float *depths = p_depth.depths.ptr();
+	const float parallax_tolerance = PARALLAX_TOLERANCE_PIXELS / MAX(pixels_per_cell, 1.0f);
+	const float parallax_tolerance_squared = parallax_tolerance * parallax_tolerance;
+
+	auto project = [&](const Vector3 &p_view) -> Vector2 {
+		const Vector3 projected = p_cam_projection.xform(p_view);
+		return Vector2((projected.x * 0.5f + 0.5f) * size.x, (projected.y * 0.5f + 0.5f) * size.y);
+	};
 
 	for (int y = 0; y < source_size.y; y++) {
 		for (int x = 0; x < source_size.x; x++) {
 			const int index = y * source_size.x + x;
 			ProjectedCell &cell = projected_cells[index];
-			cell.distance = -1.0f;
+			cell.valid = false;
 
 			const float nearest = depths[index * 2 + 0];
 			const float farthest = depths[index * 2 + 1];
-			if (!(farthest < NO_DEPTH_THRESHOLD) || !(nearest > 0.0f)) {
+			if (!(farthest < NO_DEPTH_THRESHOLD) || !(nearest > 0.0f) || nearest > farthest) {
 				continue;
 			}
 
-			// Point of the cell center on the near plane of the camera that rendered the depth (reverse Z: 1 is near).
+			// Line through the center of the cell, from the point on the near plane of the camera that rendered the depth
+			// (reverse Z: 1 is near), in its view space.
 			const Vector2 ndc((x + 0.5f) / source_size.x * 2.0f - 1.0f, (y + 0.5f) / source_size.y * 2.0f - 1.0f);
 			const Vector3 on_near = inv_gpu_projection.xform(Vector3(ndc.x, ndc.y, 1.0f));
-			Vector3 point;
+			Vector3 origin;
+			Vector3 direction;
 			if (p_depth.cam_orthogonal) {
-				point = Vector3(on_near.x, on_near.y, -farthest);
+				origin = Vector3(on_near.x, on_near.y, 0.0f);
+				direction = Vector3(0.0f, 0.0f, -1.0f);
+				cell.center = (nearest + farthest) * 0.5f;
+				cell.spread = farthest - nearest;
 			} else {
 				if (on_near.z >= 0.0f) {
 					continue;
 				}
-				point = on_near * (farthest / -on_near.z);
+				direction = on_near / -on_near.z;
+				cell.center = (1.0f / nearest + 1.0f / farthest) * 0.5f;
+				cell.spread = 1.0f / nearest - 1.0f / farthest;
 			}
 
-			const Vector3 view = to_view.xform(point);
+			cell.origin = to_view.xform(origin);
+			cell.direction = to_view.basis.xform(direction);
+			cell.nearest_depth = nearest;
+			cell.farthest_depth = farthest;
+
+			// The center depth is exact on planes, so that the quads between cells lie on the surface.
+			const float center_depth = p_depth.cam_orthogonal ? cell.center : 1.0f / cell.center;
+			const Vector3 view = cell.origin + cell.direction * center_depth;
 			if (-view.z < z_near) {
 				continue; // Behind the camera, or too close to project.
 			}
-
-			const Vector3 projected = p_cam_projection.xform(view);
-			cell.position = Vector2((projected.x * 0.5f + 0.5f) * size.x, (projected.y * 0.5f + 0.5f) * size.y);
-			cell.distance = p_cam_orthogonal ? -view.z : view.length();
-			cell.nearest_depth = nearest;
-			cell.farthest_depth = farthest;
+			cell.position = project(view);
+			cell.valid = true;
 		}
 	}
 
-	// Join neighboring cells into quads where their depths are continuous, and rasterize them with their farthest
-	// distance. Depth discontinuities (silhouettes) are left empty, as what is behind them is unknown.
+	// Join neighboring cells into quads, and rasterize them with the farthest distance their surfaces can be at.
+	// Quads are only used where what the depth hides can't have come into view since it was rendered: either the
+	// cells belong to the same surface, or the camera didn't move enough for anything behind the nearer surfaces
+	// to be revealed (always the case when it only rotated). Elsewhere, the quads are left empty.
 	bool rasterized = false;
 	for (int y = 0; y < source_size.y - 1; y++) {
 		for (int x = 0; x < source_size.x - 1; x++) {
@@ -144,17 +188,39 @@ void RendererSceneGPUOcclusionCull::GPUHZBuffer::reproject(const RendererSceneRe
 			const ProjectedCell &c10 = projected_cells[y * source_size.x + x + 1];
 			const ProjectedCell &c01 = projected_cells[(y + 1) * source_size.x + x];
 			const ProjectedCell &c11 = projected_cells[(y + 1) * source_size.x + x + 1];
-			if (c00.distance < 0.0f || c10.distance < 0.0f || c01.distance < 0.0f || c11.distance < 0.0f) {
+			if (!c00.valid || !c10.valid || !c01.valid || !c11.valid) {
 				continue;
 			}
 
 			const float nearest = MIN(MIN(c00.nearest_depth, c10.nearest_depth), MIN(c01.nearest_depth, c11.nearest_depth));
 			const float farthest = MAX(MAX(c00.farthest_depth, c10.farthest_depth), MAX(c01.farthest_depth, c11.farthest_depth));
-			if (farthest > nearest * (1.0f + CONTINUITY_TOLERANCE)) {
+			const bool same_surface = farthest <= nearest * (1.0f + CONTINUITY_TOLERANCE) || _is_planar(c00, c10, c01, c11);
+
+			// The surfaces are somewhere between the nearest and farthest depth along the lines through the cells, so
+			// their distance to the camera is at most the largest distance of the corners of that volume.
+			float distance = 0.0f;
+			float max_parallax_squared = 0.0f;
+			bool in_front = true;
+			const ProjectedCell *cells[4] = { &c00, &c10, &c01, &c11 };
+			for (const ProjectedCell *cell : cells) {
+				const Vector3 near_point = cell->origin + cell->direction * nearest;
+				const Vector3 far_point = cell->origin + cell->direction * farthest;
+				if (-near_point.z < z_near || -far_point.z < z_near) {
+					in_front = false;
+					break;
+				}
+				distance = MAX(distance, p_cam_orthogonal ? float(MAX(-near_point.z, -far_point.z)) : float(MAX(near_point.length(), far_point.length())));
+				if (!same_surface) {
+					// How much the nearer surface moved relative to the farther one in the view, which is how much of
+					// the farther one (or of what is behind it) can have been revealed next to the nearer one.
+					max_parallax_squared = MAX(max_parallax_squared, project(near_point).distance_squared_to(project(far_point)));
+				}
+			}
+			if (!in_front || max_parallax_squared > parallax_tolerance_squared) {
 				continue;
 			}
 
-			const float distance = MAX(MAX(c00.distance, c10.distance), MAX(c01.distance, c11.distance)) * DISTANCE_MARGIN * (farthest / nearest);
+			distance *= DISTANCE_MARGIN;
 			_rasterize_triangle(c00.position, c10.position, c11.position, distance);
 			_rasterize_triangle(c00.position, c11.position, c01.position, distance);
 			rasterized = true;
@@ -185,10 +251,12 @@ void RendererSceneGPUOcclusionCull::remove_buffer(RID p_buffer) {
 	buffers.erase(p_buffer);
 }
 
-void RendererSceneGPUOcclusionCull::buffer_set_size(RID p_buffer, const Size2i &p_size) {
+void RendererSceneGPUOcclusionCull::buffer_set_viewport_size(RID p_buffer, const Size2i &p_viewport_size) {
 	ERR_FAIL_COND(!buffers.has(p_buffer));
 	GPUHZBuffer &buffer = buffers[p_buffer];
-	buffer.resize(p_size);
+	const Size2i size = get_buffer_size_for_viewport(p_viewport_size);
+	buffer.resize(size);
+	buffer.pixels_per_cell = size.y > 0 ? float(p_viewport_size.y) / float(size.y) : 1.0f;
 	buffer.has_occluders = false;
 }
 
