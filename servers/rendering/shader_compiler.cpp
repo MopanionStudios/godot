@@ -459,6 +459,215 @@ static String _get_global_shader_uniform_from_type_and_index(const String &p_buf
 	}
 }
 
+// Built-in functions that take the derivatives of the 2x2 pixel quad.
+static bool _is_quad_derivative_function(const StringName &p_name) {
+	return p_name == "dFdx" || p_name == "dFdy" || p_name == "fwidth" ||
+			p_name == "dFdxCoarse" || p_name == "dFdyCoarse" || p_name == "fwidthCoarse" ||
+			p_name == "dFdxFine" || p_name == "dFdyFine" || p_name == "fwidthFine";
+}
+
+// Texture functions whose level of detail comes from the derivatives of the 2x2 pixel quad.
+static bool _is_implicit_lod_texture_function(const StringName &p_name) {
+	return p_name == "texture" || p_name == "textureProj" || p_name == "textureQueryLod";
+}
+
+// The variable that an assignment target (a variable, an element of an array or a member) belongs to.
+static bool _get_root_variable(const SL::Node *p_node, StringName &r_name, bool &r_local) {
+	while (p_node != nullptr) {
+		switch (p_node->type) {
+			case SL::Node::NODE_TYPE_VARIABLE: {
+				const SL::VariableNode *vnode = static_cast<const SL::VariableNode *>(p_node);
+				r_name = vnode->name;
+				r_local = vnode->is_local;
+				return true;
+			}
+			case SL::Node::NODE_TYPE_ARRAY: {
+				const SL::ArrayNode *anode = static_cast<const SL::ArrayNode *>(p_node);
+				r_name = anode->name;
+				r_local = anode->is_local;
+				return true;
+			}
+			case SL::Node::NODE_TYPE_MEMBER: {
+				p_node = static_cast<const SL::MemberNode *>(p_node)->owner;
+			} break;
+			default: {
+				return false;
+			}
+		}
+	}
+	return false;
+}
+
+bool ShaderCompiler::_deferred_is_shadowed_type(SL::DataType p_type) {
+	switch (p_type) {
+		case SL::TYPE_FLOAT:
+		case SL::TYPE_VEC2:
+		case SL::TYPE_VEC3:
+		case SL::TYPE_VEC4:
+		case SL::TYPE_MAT2:
+		case SL::TYPE_MAT3:
+		case SL::TYPE_MAT4:
+		case SL::TYPE_STRUCT:
+			return true;
+		default:
+			return false;
+	}
+}
+
+// Whether a statement writes to a local variable that has shadow copies, so it must be repeated for them.
+bool ShaderCompiler::_deferred_writes_shadowed(const SL::Node *p_node) const {
+	StringName name;
+	bool local = false;
+	if (p_node->type == SL::Node::NODE_TYPE_ARRAY) {
+		const SL::ArrayNode *anode = static_cast<const SL::ArrayNode *>(p_node);
+		return anode->assign_expression != nullptr && anode->is_local && deferred_shadowed.has(anode->name);
+	}
+	if (p_node->type != SL::Node::NODE_TYPE_OPERATOR) {
+		return false;
+	}
+	const SL::OperatorNode *onode = static_cast<const SL::OperatorNode *>(p_node);
+	switch (onode->op) {
+		case SL::OP_ASSIGN:
+		case SL::OP_ASSIGN_ADD:
+		case SL::OP_ASSIGN_SUB:
+		case SL::OP_ASSIGN_MUL:
+		case SL::OP_ASSIGN_DIV:
+		case SL::OP_ASSIGN_SHIFT_LEFT:
+		case SL::OP_ASSIGN_SHIFT_RIGHT:
+		case SL::OP_ASSIGN_MOD:
+		case SL::OP_ASSIGN_BIT_AND:
+		case SL::OP_ASSIGN_BIT_OR:
+		case SL::OP_ASSIGN_BIT_XOR:
+		case SL::OP_INCREMENT:
+		case SL::OP_DECREMENT:
+		case SL::OP_POST_INCREMENT:
+		case SL::OP_POST_DECREMENT: {
+			return _get_root_variable(onode->arguments[0], name, local) && local && deferred_shadowed.has(name);
+		}
+		case SL::OP_CALL: {
+			if (onode->arguments[0]->type != SL::Node::NODE_TYPE_VARIABLE) {
+				return false;
+			}
+			const StringName func_name = static_cast<const SL::VariableNode *>(onode->arguments[0])->name;
+			const SL::FunctionNode *func = nullptr;
+			if (!internal_functions.has(func_name)) {
+				for (int i = 0; i < shader->vfunctions.size(); i++) {
+					if (shader->vfunctions[i].name == func_name) {
+						func = shader->vfunctions[i].function;
+						break;
+					}
+				}
+			}
+			for (int i = 1; i < onode->arguments.size(); i++) {
+				bool out = false;
+				if (internal_functions.has(func_name)) {
+					out = SL::is_builtin_func_out_parameter(func_name, i - 1);
+				} else if (func != nullptr && i - 1 < func->arguments.size()) {
+					out = func->arguments[i - 1].qualifier == SL::ARGUMENT_QUALIFIER_OUT || func->arguments[i - 1].qualifier == SL::ARGUMENT_QUALIFIER_INOUT;
+				}
+				if (out && _get_root_variable(onode->arguments[i], name, local) && local && deferred_shadowed.has(name)) {
+					return true;
+				}
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+// Whether code takes derivatives of the 2x2 pixel quad, directly or through the functions of the shader it calls.
+bool ShaderCompiler::_uses_quad_derivatives(const SL::Node *p_node, HashSet<StringName> &r_visited) const {
+	if (p_node == nullptr) {
+		return false;
+	}
+	switch (p_node->type) {
+		case SL::Node::NODE_TYPE_BLOCK: {
+			for (const SL::Node *statement : static_cast<const SL::BlockNode *>(p_node)->statements) {
+				if (_uses_quad_derivatives(statement, r_visited)) {
+					return true;
+				}
+			}
+		} break;
+		case SL::Node::NODE_TYPE_VARIABLE_DECLARATION: {
+			for (const SL::VariableDeclarationNode::Declaration &declaration : static_cast<const SL::VariableDeclarationNode *>(p_node)->declarations) {
+				if (_uses_quad_derivatives(declaration.size_expression, r_visited)) {
+					return true;
+				}
+				for (const SL::Node *initializer : declaration.initializer) {
+					if (_uses_quad_derivatives(initializer, r_visited)) {
+						return true;
+					}
+				}
+			}
+		} break;
+		case SL::Node::NODE_TYPE_OPERATOR: {
+			const SL::OperatorNode *onode = static_cast<const SL::OperatorNode *>(p_node);
+			if (onode->op == SL::OP_CALL && onode->arguments[0]->type == SL::Node::NODE_TYPE_VARIABLE) {
+				const StringName func_name = static_cast<const SL::VariableNode *>(onode->arguments[0])->name;
+				if (internal_functions.has(func_name)) {
+					if (_is_quad_derivative_function(func_name) || _is_implicit_lod_texture_function(func_name)) {
+						return true;
+					}
+				} else if (!r_visited.has(func_name)) {
+					r_visited.insert(func_name);
+					for (int i = 0; i < shader->vfunctions.size(); i++) {
+						if (shader->vfunctions[i].name == func_name && _uses_quad_derivatives(shader->vfunctions[i].function->body, r_visited)) {
+							return true;
+						}
+					}
+				}
+			}
+			for (int i = 0; i < onode->arguments.size(); i++) {
+				if (_uses_quad_derivatives(onode->arguments[i], r_visited)) {
+					return true;
+				}
+			}
+		} break;
+		case SL::Node::NODE_TYPE_CONTROL_FLOW: {
+			const SL::ControlFlowNode *cfnode = static_cast<const SL::ControlFlowNode *>(p_node);
+			for (const SL::Node *expression : cfnode->expressions) {
+				if (_uses_quad_derivatives(expression, r_visited)) {
+					return true;
+				}
+			}
+			for (const SL::BlockNode *block : cfnode->blocks) {
+				if (_uses_quad_derivatives(block, r_visited)) {
+					return true;
+				}
+			}
+		} break;
+		case SL::Node::NODE_TYPE_MEMBER: {
+			const SL::MemberNode *mnode = static_cast<const SL::MemberNode *>(p_node);
+			return _uses_quad_derivatives(mnode->owner, r_visited) || _uses_quad_derivatives(mnode->index_expression, r_visited) ||
+					_uses_quad_derivatives(mnode->assign_expression, r_visited) || _uses_quad_derivatives(mnode->call_expression, r_visited);
+		}
+		case SL::Node::NODE_TYPE_ARRAY: {
+			const SL::ArrayNode *anode = static_cast<const SL::ArrayNode *>(p_node);
+			return _uses_quad_derivatives(anode->index_expression, r_visited) || _uses_quad_derivatives(anode->call_expression, r_visited) ||
+					_uses_quad_derivatives(anode->assign_expression, r_visited);
+		}
+		case SL::Node::NODE_TYPE_ARRAY_CONSTRUCT: {
+			for (const SL::Node *initializer : static_cast<const SL::ArrayConstructNode *>(p_node)->initializer) {
+				if (_uses_quad_derivatives(initializer, r_visited)) {
+					return true;
+				}
+			}
+		} break;
+		default:
+			break;
+	}
+	return false;
+}
+
+String ShaderCompiler::_dump_deferred_shifted(const SL::Node *p_node, int p_shift, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions) {
+	const int prev_shift = deferred_shift;
+	deferred_shift = p_shift;
+	String code = _dump_node_code(p_node, p_level, r_gen_code, p_actions, p_default_actions, false);
+	deferred_shift = prev_shift;
+	return code;
+}
+
 String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions, bool p_assigning, bool p_use_scope) {
 	String code;
 
@@ -723,6 +932,8 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 			// For deferred globals: varyings are plain variables, with a copy per triangle vertex that gets interpolated.
 			String deferred_capture_code;
 			String deferred_interpolate_code;
+			// And their values at the next pixel to the right and below (see GeneratedCode::deferred_fragment).
+			String deferred_interpolate_shifted_code;
 
 			for (int k = 0; k < varying_names.size(); k++) {
 				const StringName &varying_name = varying_names[k];
@@ -764,19 +975,26 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 					const String type = _prestr(varying.precision, ShaderLanguage::is_float_type(varying.type)) + _typestr(varying.type);
 					const String array = varying.array_size > 0 ? "[" + itos(varying.array_size) + "]" : String();
 					r_gen_code.deferred_globals += type + " " + name + array + ";\n";
+					r_gen_code.deferred_globals += type + " " + name + "_dsx" + array + ";\n";
+					r_gen_code.deferred_globals += type + " " + name + "_dsy" + array + ";\n";
 					r_gen_code.deferred_globals += type + " " + name + "_dv[3]" + array + ";\n";
 
 					deferred_capture_code += "\t" + name + "_dv[v] = " + name + ";\n";
 
-					if (varying.interpolation == SL::INTERPOLATION_FLAT || !ShaderLanguage::is_float_type(varying.type)) {
-						// Vulkan uses the first vertex as the provoking vertex.
-						deferred_interpolate_code += "\t" + name + " = " + name + "_dv[0];\n";
-					} else if (varying.array_size > 0) {
-						deferred_interpolate_code += "\tfor (int i = 0; i < " + itos(varying.array_size) + "; i++) {\n";
-						deferred_interpolate_code += "\t\t" + name + "[i] = " + name + "_dv[0][i] * b.x + " + name + "_dv[1][i] * b.y + " + name + "_dv[2][i] * b.z;\n";
-						deferred_interpolate_code += "\t}\n";
-					} else {
-						deferred_interpolate_code += "\t" + name + " = " + name + "_dv[0] * b.x + " + name + "_dv[1] * b.y + " + name + "_dv[2] * b.z;\n";
+					for (int shift = 0; shift < 3; shift++) {
+						const String target = name + (shift == 0 ? "" : (shift == 1 ? "_dsx" : "_dsy"));
+						const String b = shift == 0 ? "b" : (shift == 1 ? "bx" : "by");
+						String &out = shift == 0 ? deferred_interpolate_code : deferred_interpolate_shifted_code;
+						if (varying.interpolation == SL::INTERPOLATION_FLAT || !ShaderLanguage::is_float_type(varying.type)) {
+							// Vulkan uses the first vertex as the provoking vertex.
+							out += "\t" + target + " = " + name + "_dv[0];\n";
+						} else if (varying.array_size > 0) {
+							out += "\tfor (int i = 0; i < " + itos(varying.array_size) + "; i++) {\n";
+							out += "\t\t" + target + "[i] = " + name + "_dv[0][i] * " + b + ".x + " + name + "_dv[1][i] * " + b + ".y + " + name + "_dv[2][i] * " + b + ".z;\n";
+							out += "\t}\n";
+						} else {
+							out += "\t" + target + " = " + name + "_dv[0] * " + b + ".x + " + name + "_dv[1] * " + b + ".y + " + name + "_dv[2] * " + b + ".z;\n";
+						}
 					}
 				}
 
@@ -831,6 +1049,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 			if (gen_deferred_globals) {
 				r_gen_code.deferred_globals += "\nvoid deferred_capture_user_varyings(uint v) {\n" + deferred_capture_code + "}\n";
 				r_gen_code.deferred_globals += "\nvoid deferred_interpolate_user_varyings(vec3 b) {\n" + deferred_interpolate_code + "}\n";
+				r_gen_code.deferred_globals += "\nvoid deferred_interpolate_user_varyings_shifted(vec3 bx, vec3 by) {\n" + deferred_interpolate_shifted_code + "}\n";
 			}
 
 			HashMap<StringName, String> function_code;
@@ -842,6 +1061,43 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				current_func_name = fnode->name;
 				function_code[fnode->name] = _dump_node_code(fnode->body, p_level + 1, r_gen_code, p_actions, p_default_actions, p_assigning);
 				function = nullptr;
+			}
+
+			if (gen_deferred_globals) {
+				// The fragment function again, for the deferred texturing resolve, with derivatives computed from the values
+				// at the next pixels (see GeneratedCode::deferred_fragment). Code that still needs quad derivatives (the
+				// shader's own functions and light()) keeps the regular fragment function.
+				const SL::FunctionNode *fragment_func = nullptr;
+				bool supported = true;
+				for (int i = 0; i < pnode->vfunctions.size(); i++) {
+					SL::FunctionNode *fnode = pnode->vfunctions[i].function;
+					if (!p_actions.entry_point_stages.has(fnode->name) || p_actions.entry_point_stages[fnode->name] != STAGE_FRAGMENT) {
+						continue;
+					}
+					if (fnode->name == SNAME("fragment")) {
+						fragment_func = fnode;
+					} else {
+						HashSet<StringName> visited;
+						if (_uses_quad_derivatives(fnode->body, visited)) {
+							supported = false;
+						}
+					}
+				}
+				if (fragment_func != nullptr && supported) {
+					function = fragment_func;
+					current_func_name = fragment_func->name;
+					deferred_derivatives = true;
+					deferred_derivatives_failed = false;
+					deferred_shift = 0;
+					deferred_shadowed.clear();
+					String deferred_code = _dump_node_code(fragment_func->body, p_level + 1, r_gen_code, p_actions, p_default_actions, p_assigning);
+					deferred_derivatives = false;
+					deferred_shadowed.clear();
+					function = nullptr;
+					if (!deferred_derivatives_failed) {
+						r_gen_code.deferred_fragment = deferred_code;
+					}
+				}
 			}
 
 			//place functions in actual code
@@ -878,6 +1134,13 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 		case SL::Node::NODE_TYPE_BLOCK: {
 			SL::BlockNode *bnode = (SL::BlockNode *)p_node;
 
+			// Shadow copies declared in this block go out of scope with it.
+			const bool deferred_scope = deferred_derivatives && deferred_shift == 0;
+			HashSet<StringName> deferred_outer_shadowed;
+			if (deferred_scope) {
+				deferred_outer_shadowed = deferred_shadowed;
+			}
+
 			//variables
 			if (!bnode->single_statement) {
 				code += _mktab(p_level - 1) + "{\n";
@@ -894,10 +1157,40 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 					}
 				} else {
 					code += _mktab(p_level) + scode + ";\n";
+
+					if (deferred_derivatives && deferred_shift == 0 && !bnode->use_comma_between_statements) {
+						// Keep the shadow copies of local variables up to date, with the values at the next pixels.
+						const SL::Node *statement = *itr;
+						if (statement->type == SL::Node::NODE_TYPE_VARIABLE_DECLARATION) {
+							const SL::VariableDeclarationNode *vdnode = static_cast<const SL::VariableDeclarationNode *>(statement);
+							if (_deferred_is_shadowed_type(vdnode->datatype)) {
+								deferred_declaring_shadow = true;
+								for (int shift = 1; shift <= 2; shift++) {
+									code += _mktab(p_level) + _dump_deferred_shifted(statement, shift, p_level, r_gen_code, p_actions, p_default_actions) + ";\n";
+								}
+								deferred_declaring_shadow = false;
+								for (const SL::VariableDeclarationNode::Declaration &declaration : vdnode->declarations) {
+									deferred_shadowed.insert(declaration.name);
+								}
+							} else {
+								// Hides a variable of an outer block that may have shadow copies.
+								for (const SL::VariableDeclarationNode::Declaration &declaration : vdnode->declarations) {
+									deferred_shadowed.erase(declaration.name);
+								}
+							}
+						} else if (_deferred_writes_shadowed(statement)) {
+							for (int shift = 1; shift <= 2; shift++) {
+								code += _mktab(p_level) + _dump_deferred_shifted(statement, shift, p_level, r_gen_code, p_actions, p_default_actions) + ";\n";
+							}
+						}
+					}
 				}
 			}
 			if (!bnode->single_statement) {
 				code += _mktab(p_level - 1) + "}\n";
+			}
+			if (deferred_scope) {
+				deferred_shadowed = deferred_outer_shadowed;
 			}
 
 		} break;
@@ -918,6 +1211,9 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 					declaration += ",";
 				}
 				declaration += _mkid(vdnode->declarations[i].name);
+				if (deferred_declaring_shadow) {
+					declaration += _deferred_suffix();
+				}
 				if (is_array) {
 					declaration += "[";
 					if (vdnode->declarations[i].size_expression != nullptr) {
@@ -1068,6 +1364,20 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				}
 			}
 
+			if (deferred_shift != 0) {
+				// The value at the next pixel: local variables have shadow copies, varyings and some built-ins are
+				// interpolated there too. Anything else is the same across pixels.
+				if (vnode->is_local) {
+					if (deferred_shadowed.has(vnode->name)) {
+						code += _deferred_suffix();
+					}
+				} else if (p_default_actions.deferred_shift_renames.has(vnode->name)) {
+					code = p_default_actions.deferred_shift_renames[vnode->name] + _deferred_suffix();
+				} else if (shader->varyings.has(vnode->name) && !p_default_actions.renames.has(vnode->name)) {
+					code = _mkid(vnode->name) + _deferred_suffix();
+				}
+			}
+
 		} break;
 		case SL::Node::NODE_TYPE_ARRAY_CONSTRUCT: {
 			SL::ArrayConstructNode *acnode = (SL::ArrayConstructNode *)p_node;
@@ -1165,6 +1475,10 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 					}
 					code += _mkid(anode->name);
 				}
+			}
+
+			if (deferred_shift != 0 && ((anode->is_local && deferred_shadowed.has(anode->name)) || (!anode->is_local && shader->varyings.has(anode->name)))) {
+				code += _deferred_suffix();
 			}
 
 			if (anode->call_expression != nullptr) {
@@ -1268,6 +1582,41 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 						}
 					}
 
+					if (deferred_derivatives && onode->op == SL::OP_CALL) {
+						if (is_internal_func) {
+							const bool derivative_func = _is_quad_derivative_function(vnode->name);
+							if (deferred_shift != 0 && (derivative_func || _is_implicit_lod_texture_function(vnode->name))) {
+								// Values at the next pixels flow through derivatives and texture reads unchanged.
+								return _dump_deferred_shifted(p_node, 0, p_level, r_gen_code, p_actions, p_default_actions);
+							}
+							if (derivative_func) {
+								const String center = _dump_deferred_shifted(onode->arguments[1], 0, p_level, r_gen_code, p_actions, p_default_actions);
+								const String dx = "((" + _dump_deferred_shifted(onode->arguments[1], 1, p_level, r_gen_code, p_actions, p_default_actions) + ") - (" + center + "))";
+								const String dy = "((" + _dump_deferred_shifted(onode->arguments[1], 2, p_level, r_gen_code, p_actions, p_default_actions) + ") - (" + center + "))";
+								const String name = vnode->name;
+								if (name.begins_with("dFdx")) {
+									return dx;
+								} else if (name.begins_with("dFdy")) {
+									return dy;
+								}
+								return "(abs" + dx + " + abs" + dy + ")";
+							}
+							if (vnode->name == "textureProj" || vnode->name == "textureQueryLod") {
+								deferred_derivatives_failed = true;
+							}
+						} else if (func != nullptr) {
+							HashSet<StringName> visited;
+							visited.insert(vnode->name);
+							if (_uses_quad_derivatives(func->body, visited)) {
+								deferred_derivatives_failed = true;
+							}
+						}
+					}
+					// texture() becomes textureGrad() with the coordinates at the next pixels (see deferred_fragment).
+					const bool deferred_texture_grad = deferred_derivatives && deferred_shift == 0 && onode->op == SL::OP_CALL && is_internal_func && vnode->name == "texture" && onode->arguments.size() >= 3;
+					String deferred_sampler_code;
+					String deferred_coord_code;
+
 					bool is_texture_func = false;
 					bool is_screen_texture = false;
 					bool is_radiance_texture = false;
@@ -1310,6 +1659,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 						if (i > 1) {
 							code += ", ";
 						}
+						const int argument_start = code.length();
 
 						bool is_out_qualifier = false;
 						if (is_internal_func) {
@@ -1478,8 +1828,39 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 						} else {
 							code += node_code;
 						}
+						if (deferred_texture_grad && i == 1) {
+							deferred_sampler_code = code.substr(argument_start);
+						} else if (deferred_texture_grad && i == 2) {
+							deferred_coord_code = code.substr(argument_start);
+						}
 					}
 					code += ")";
+					if (deferred_texture_grad) {
+						// Array textures only take gradients of the coordinates within a layer.
+						String swizzle;
+						switch (onode->arguments[1]->get_datatype()) {
+							case SL::TYPE_SAMPLER2DARRAY:
+							case SL::TYPE_ISAMPLER2DARRAY:
+							case SL::TYPE_USAMPLER2DARRAY:
+								swizzle = ".xy";
+								break;
+							case SL::TYPE_SAMPLERCUBEARRAY:
+								swizzle = ".xyz";
+								break;
+							default:
+								break;
+						}
+						const String coord = _dump_deferred_shifted(onode->arguments[2], 0, p_level, r_gen_code, p_actions, p_default_actions);
+						String dx = "((" + _dump_deferred_shifted(onode->arguments[2], 1, p_level, r_gen_code, p_actions, p_default_actions) + ") - (" + coord + "))" + swizzle;
+						String dy = "((" + _dump_deferred_shifted(onode->arguments[2], 2, p_level, r_gen_code, p_actions, p_default_actions) + ") - (" + coord + "))" + swizzle;
+						if (onode->arguments.size() > 3) {
+							// A bias scales the footprint.
+							const String scale = "exp2(" + _dump_deferred_shifted(onode->arguments[3], 0, p_level, r_gen_code, p_actions, p_default_actions) + ")";
+							dx = "(" + dx + " * " + scale + ")";
+							dy = "(" + dy + " * " + scale + ")";
+						}
+						code = "textureGrad(" + deferred_sampler_code + ", " + deferred_coord_code + ", " + dx + ", " + dy + ")";
+					}
 					if (is_screen_texture && !texture_func_returns_data && actions.apply_luminance_multiplier) {
 						if (RS::get_singleton()->is_low_end()) {
 							code = "(" + code + " / vec4(vec3(scene_data_block.data.luminance_multiplier), 1.0))";
@@ -1715,6 +2096,7 @@ Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, Iden
 	}
 	r_gen_code.deferred_globals = String();
 	r_gen_code.deferred_uniforms = String();
+	r_gen_code.deferred_fragment = String();
 	r_gen_code.uses_fragment_time = false;
 	r_gen_code.uses_vertex_time = false;
 	r_gen_code.uses_global_textures = false;

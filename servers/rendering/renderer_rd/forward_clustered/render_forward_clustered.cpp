@@ -98,6 +98,10 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_deferred_v
 		// Visibility ID (offset by one, zero is empty) and primitive ID.
 		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_VISIBILITY, RD::DATA_FORMAT_R32G32_UINT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
 	}
+	if (!render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH)) {
+		// Resolve batch (offset by one, zero is empty), read by the tile classification (see deferred_tiles.glsl).
+		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
+	}
 }
 
 RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_visibility_fb() {
@@ -106,21 +110,10 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_visib
 
 	// Deferred texturing is not used with MSAA nor multiview.
 	RID visibility = get_deferred_visibility();
+	RID batch = get_deferred_batch();
 	RID depth = render_buffers->get_depth_texture();
 
-	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, visibility, depth);
-}
-
-RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_batch_depth_fb() {
-	ERR_FAIL_NULL_V(render_buffers, RID());
-
-	if (!render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH)) {
-		// The resolve batch of each pixel, as a depth (see deferred_classify.glsl). D16 is supported everywhere.
-		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH, RD::DATA_FORMAT_D16_UNORM, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-	}
-
-	RID batch_depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH);
-	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, batch_depth);
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, visibility, batch, depth);
 }
 
 RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_normal_roughness_fb(bool p_voxel_gi) {
@@ -128,21 +121,20 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_norma
 	ensure_normal_roughness_texture();
 
 	RID normal_roughness = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_NORMAL_ROUGHNESS);
-	RID batch_depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH);
 	if (p_voxel_gi) {
 		ensure_voxelgi();
 		RID voxel_gi = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI);
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness, voxel_gi, batch_depth);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness, voxel_gi);
 	}
 
-	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness, batch_depth);
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness);
 }
 
 RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_color_fb(uint32_t p_color_pass_flags) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 
-	// The same color attachments as the opaque pass (deferred texturing is not used with MSAA nor multiview), with
-	// the batch depth instead of the scene depth.
+	// The same color attachments as the opaque pass (deferred texturing is not used with MSAA nor multiview), without
+	// depth: the resolve draws the screen tiles of each batch (see deferred_tiles.glsl).
 	RID color = render_buffers->get_internal_texture();
 
 	RID specular;
@@ -157,13 +149,11 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_color
 		velocity_buffer = render_buffers->get_velocity_buffer(false);
 	}
 
-	RID batch_depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH);
-
 	if (render_buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
 		RID vrs_texture = render_buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE);
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, batch_depth, vrs_texture);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, vrs_texture);
 	} else {
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, batch_depth);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer);
 	}
 }
 
@@ -1975,50 +1965,6 @@ void RenderForwardClustered::_process_sss(Ref<RenderSceneBuffersRD> p_render_buf
 	}
 }
 
-Rect2 RenderForwardClustered::_get_deferred_batch_rect(const RenderDataRD *p_render_data, const SceneState::DeferredBatch &p_batch, bool p_full_screen) const {
-	const Rect2 full_screen = Rect2(-1.0, -1.0, 2.0, 2.0);
-	if (p_full_screen) {
-		return full_screen;
-	}
-
-	// Bounds of all instances drawn by the batch (multimeshes include all their instances).
-	const RenderList &rl = render_list[RENDER_LIST_DEFERRED];
-	uint32_t repeat = rl.element_info[p_batch.element_index].repeat;
-	AABB aabb = rl.elements[p_batch.element_index]->owner->transformed_aabb;
-	for (uint32_t i = 1; i < repeat; i++) {
-		aabb.merge_with(rl.elements[p_batch.element_index + i]->owner->transformed_aabb);
-	}
-
-	// Same projection as the one used by the shaders (including depth correction and jitter).
-	Projection view_projection = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
-
-	Vector2 rect_min = Vector2(Math::INF, Math::INF);
-	Vector2 rect_max = Vector2(-Math::INF, -Math::INF);
-	for (int i = 0; i < 8; i++) {
-		Vector3 corner = aabb.get_endpoint(i);
-		Vector4 clip = view_projection.xform(Vector4(corner.x, corner.y, corner.z, 1.0));
-		if (clip.w <= CMP_EPSILON) {
-			// Crosses the camera plane, the projection is unbounded.
-			return full_screen;
-		}
-		Vector2 ndc = Vector2(clip.x, clip.y) / clip.w;
-		rect_min = rect_min.min(ndc);
-		rect_max = rect_max.max(ndc);
-	}
-
-	// Pad by a couple of pixels, so rasterization rules and precision don't leave pixels out.
-	Size2 screen_size = p_render_data->render_buffers.is_valid() ? Size2(p_render_data->render_buffers->get_internal_size()) : Size2(1.0, 1.0);
-	Vector2 pad = Vector2(4.0, 4.0) / screen_size.max(Size2(1.0, 1.0));
-	rect_min = (rect_min - pad).clampf(-1.0, 1.0);
-	rect_max = (rect_max + pad).clampf(-1.0, 1.0);
-
-	if (rect_max.x <= rect_min.x || rect_max.y <= rect_min.y) {
-		return Rect2();
-	}
-
-	return Rect2(rect_min, rect_max - rect_min);
-}
-
 void RenderForwardClustered::_render_deferred_resolve(DeferredResolvePass p_pass, const RenderDataRD *p_render_data, RID p_framebuffer, RID p_render_pass_uniform_set, uint32_t p_color_pass_flags, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization, bool p_use_directional_soft_shadows, RID p_visibility_texture) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RD *rd = RD::get_singleton();
@@ -2038,8 +1984,9 @@ void RenderForwardClustered::_render_deferred_resolve(DeferredResolvePass p_pass
 	RID prev_material_uniform_set;
 	RID prev_deferred_uniform_set;
 
-	for (uint32_t batch_index = 0; batch_index < scene_state.deferred_batches.size(); batch_index++) {
-		const SceneState::DeferredBatch &batch = scene_state.deferred_batches[batch_index];
+	const Vector2 pixel_to_ndc = Vector2(2.0, 2.0) / Vector2(p_render_data->render_buffers->get_internal_size()).max(Vector2(1.0, 1.0));
+
+	for (const SceneState::DeferredBatch &batch : scene_state.deferred_batches) {
 		const GeometryInstanceSurfaceDataCache *surf = rl.elements[batch.element_index];
 		const RenderElementInfo &element_info = rl.element_info[batch.element_index];
 		const GeometryInstanceForwardClustered *inst = surf->owner;
@@ -2131,13 +2078,9 @@ void RenderForwardClustered::_render_deferred_resolve(DeferredResolvePass p_pass
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, index_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, vertex_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, attribute_buffer),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, p_visibility_texture));
-
-		const bool full_screen = shader->uses_position || shader->writes_modelview_or_projection;
-		Rect2 rect = _get_deferred_batch_rect(p_render_data, batch, full_screen);
-		if (rect.has_area() == false) {
-			continue;
-		}
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, p_visibility_texture),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, deferred_tiles.tiles_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, deferred_tiles.args_buffer));
 
 		if (pipeline != prev_pipeline) {
 			rd->draw_list_bind_render_pipeline(draw_list, pipeline);
@@ -2186,52 +2129,84 @@ void RenderForwardClustered::_render_deferred_resolve(DeferredResolvePass p_pass
 		surface_format |= mesh_storage->mesh_surface_is_index_16(mesh_surface) ? (1u << 22) : 0;
 		push_constant.surface_format = surface_format;
 
-		push_constant.rect[0] = rect.position.x;
-		push_constant.rect[1] = rect.position.y;
-		push_constant.rect[2] = rect.position.x + rect.size.x;
-		push_constant.rect[3] = rect.position.y + rect.size.y;
-		push_constant.batch = batch_index;
+		push_constant.pixel_to_ndc[0] = pixel_to_ndc.x;
+		push_constant.pixel_to_ndc[1] = pixel_to_ndc.y;
+		push_constant.batch = batch.element_index;
 
+		// One quad per screen tile where the batch is visible (see deferred_tiles.glsl).
 		rd->draw_list_set_push_constant(draw_list, &push_constant, sizeof(SceneState::DeferredResolvePushConstant));
-		rd->draw_list_draw(draw_list, false, 1, 6);
+		rd->draw_list_draw_indirect(draw_list, false, deferred_tiles.args_buffer, batch.element_index * DEFERRED_DRAW_ARGS_STRIDE * sizeof(uint32_t), 1, 0);
 	}
 
 	rd->draw_list_end();
 }
 
-void RenderForwardClustered::_render_deferred_classify(const RenderDataRD *p_render_data, RID p_framebuffer, RID p_visibility_texture) {
+void RenderForwardClustered::_render_deferred_tiles(const RenderDataRD *p_render_data, RID p_batch_texture) {
 	RD *rd = RD::get_singleton();
-	const uint32_t batch_count = scene_state.deferred_batches.size();
 
-	// Without batches, the depth is just cleared: nothing is resolved.
-	if (batch_count > 0) {
-		deferred_classify.batch_id_first.resize(batch_count);
-		for (uint32_t i = 0; i < batch_count; i++) {
-			deferred_classify.batch_id_first[i] = scene_state.deferred_batches[i].id_first;
-		}
-		if (deferred_classify.batch_buffer_size < batch_count) {
-			if (deferred_classify.batch_buffer.is_valid()) {
-				rd->free_rid(deferred_classify.batch_buffer);
-			}
-			deferred_classify.batch_buffer_size = MAX(Math::next_power_of_2(batch_count), 64u);
-			deferred_classify.batch_buffer = rd->storage_buffer_create(deferred_classify.batch_buffer_size * sizeof(uint32_t));
-		}
-		rd->buffer_update(deferred_classify.batch_buffer, 0, batch_count * sizeof(uint32_t), deferred_classify.batch_id_first.ptr());
+	// Batches are keyed by their first element in the deferred render list (the visibility pass writes it).
+	const uint32_t batch_count = render_list[RENDER_LIST_DEFERRED].elements.size();
+	const Size2i size = p_render_data->render_buffers->get_internal_size();
+	const Size2i tiles = Size2i(Math::division_round_up(size.x, (int)DEFERRED_TILE_SIZE), Math::division_round_up(size.y, (int)DEFERRED_TILE_SIZE));
+	if (batch_count == 0 || tiles.x <= 0 || tiles.y <= 0) {
+		return;
 	}
 
-	RD::DrawListID draw_list = rd->draw_list_begin(p_framebuffer, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
-	if (batch_count > 0) {
-		RID shader = deferred_classify.shader.version_get_shader(deferred_classify.shader_version, 0);
-		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED), p_visibility_texture })),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, deferred_classify.batch_buffer));
-		uint32_t push_constant[4] = { batch_count, 0, 0, 0 };
-		rd->draw_list_bind_render_pipeline(draw_list, deferred_classify.pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer)));
-		rd->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
-		rd->draw_list_set_push_constant(draw_list, push_constant, sizeof(push_constant));
-		rd->draw_list_draw(draw_list, false, 1, 3);
+	if (deferred_tiles.batch_capacity < batch_count) {
+		if (deferred_tiles.counts_buffer.is_valid()) {
+			rd->free_rid(deferred_tiles.counts_buffer);
+			rd->free_rid(deferred_tiles.args_buffer);
+		}
+		deferred_tiles.batch_capacity = MAX(Math::next_power_of_2(batch_count), 64u);
+		deferred_tiles.counts_buffer = rd->storage_buffer_create(deferred_tiles.batch_capacity * sizeof(uint32_t));
+		deferred_tiles.args_buffer = rd->storage_buffer_create(deferred_tiles.batch_capacity * DEFERRED_DRAW_ARGS_STRIDE * sizeof(uint32_t), Span<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	}
-	rd->draw_list_end();
+	// Each tile is listed once per batch visible in it: at most once per pixel.
+	const uint32_t tile_capacity = uint32_t(tiles.x * tiles.y) * MIN(DEFERRED_TILE_SIZE * DEFERRED_TILE_SIZE, Math::next_power_of_2(batch_count));
+	if (deferred_tiles.tile_capacity < tile_capacity) {
+		if (deferred_tiles.tiles_buffer.is_valid()) {
+			rd->free_rid(deferred_tiles.tiles_buffer);
+		}
+		deferred_tiles.tile_capacity = tile_capacity;
+		deferred_tiles.tiles_buffer = rd->storage_buffer_create(tile_capacity * sizeof(uint32_t));
+	}
+
+	rd->buffer_clear(deferred_tiles.counts_buffer, 0, batch_count * sizeof(uint32_t));
+
+	RID nearest = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RD::Uniform batch_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_batch_texture }));
+	RD::Uniform counts_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, deferred_tiles.counts_buffer);
+	RD::Uniform args_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, deferred_tiles.args_buffer);
+	RD::Uniform tiles_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, deferred_tiles.tiles_buffer);
+
+	int32_t push_constant[4] = { size.x, size.y, int32_t(batch_count), 0 };
+
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+
+	// Count the tiles of each batch.
+	RID shader = deferred_tiles.shader.version_get_shader(deferred_tiles.shader_version, DEFERRED_TILES_COUNT);
+	rd->compute_list_bind_compute_pipeline(compute_list, deferred_tiles.pipelines[DEFERRED_TILES_COUNT]);
+	rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(shader, 0, batch_uniform, counts_uniform), 0);
+	rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
+	rd->compute_list_dispatch(compute_list, tiles.x, tiles.y, 1);
+	rd->compute_list_add_barrier(compute_list);
+
+	// Where the tiles of each batch go, and its draw arguments.
+	shader = deferred_tiles.shader.version_get_shader(deferred_tiles.shader_version, DEFERRED_TILES_OFFSETS);
+	rd->compute_list_bind_compute_pipeline(compute_list, deferred_tiles.pipelines[DEFERRED_TILES_OFFSETS]);
+	rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(shader, 0, counts_uniform, args_uniform), 0);
+	rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
+	rd->compute_list_dispatch(compute_list, 1, 1, 1);
+	rd->compute_list_add_barrier(compute_list);
+
+	// List them.
+	shader = deferred_tiles.shader.version_get_shader(deferred_tiles.shader_version, DEFERRED_TILES_FILL);
+	rd->compute_list_bind_compute_pipeline(compute_list, deferred_tiles.pipelines[DEFERRED_TILES_FILL]);
+	rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(shader, 0, batch_uniform, counts_uniform, args_uniform, tiles_uniform), 0);
+	rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
+	rd->compute_list_dispatch(compute_list, tiles.x, tiles.y, 1);
+
+	rd->compute_list_end();
 }
 
 void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
@@ -2738,14 +2713,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RenderListParameters render_list_params(render_list[RENDER_LIST_DEFERRED].elements.ptr(), render_list[RENDER_LIST_DEFERRED].element_info.ptr(), render_list[RENDER_LIST_DEFERRED].elements.size(), reverse_cull, PASS_MODE_DEFERRED_VISIBILITY, 0, false, p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization, true);
 		Vector<Color> visibility_clear;
 		visibility_clear.push_back(Color(0, 0, 0, 0));
-		_render_list_with_draw_list(&render_list_params, rb_data->get_deferred_visibility_fb(), RD::DRAW_CLEAR_COLOR_0, visibility_clear, 0.0f, 0u, p_render_data->render_region);
+		visibility_clear.push_back(Color(0, 0, 0, 0));
+		_render_list_with_draw_list(&render_list_params, rb_data->get_deferred_visibility_fb(), RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1, visibility_clear, 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
 
-		// Tag each pixel with its resolve batch, so the resolve only runs where its batch is visible.
-		RENDER_TIMESTAMP("Classify Deferred Batches");
-		RD::get_singleton()->draw_command_begin_label("Classify Deferred Batches");
-		_render_deferred_classify(p_render_data, rb_data->get_deferred_batch_depth_fb(), rb_data->get_deferred_visibility());
+		// List the screen tiles of each resolve batch, so the resolve only runs where its batch is visible.
+		RENDER_TIMESTAMP("Classify Deferred Tiles");
+		RD::get_singleton()->draw_command_begin_label("Classify Deferred Tiles");
+		_render_deferred_tiles(p_render_data, rb_data->get_deferred_batch());
 		RD::get_singleton()->draw_command_end_label();
 
 		if (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI) {
@@ -5845,17 +5821,15 @@ RenderForwardClustered::RenderForwardClustered() {
 			// The resolve reads vertex attributes and indices from the mesh buffers.
 			RendererRD::MeshStorage::get_singleton()->set_mesh_buffers_as_storage(true);
 
-			Vector<String> classify_modes;
-			classify_modes.push_back("");
-			deferred_classify.shader.initialize(classify_modes);
-			deferred_classify.shader_version = deferred_classify.shader.version_create();
-			// Writes the batch as a depth, always.
-			RD::PipelineDepthStencilState classify_depth;
-			classify_depth.enable_depth_test = true;
-			classify_depth.enable_depth_write = true;
-			classify_depth.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
-			RD::PipelineColorBlendState no_color;
-			deferred_classify.pipeline.setup(deferred_classify.shader.version_get_shader(deferred_classify.shader_version, 0), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), classify_depth, no_color, 0);
+			Vector<String> tiles_modes;
+			tiles_modes.push_back("\n#define MODE_COUNT\n"); // DEFERRED_TILES_COUNT
+			tiles_modes.push_back("\n#define MODE_OFFSETS\n"); // DEFERRED_TILES_OFFSETS
+			tiles_modes.push_back("\n#define MODE_FILL\n"); // DEFERRED_TILES_FILL
+			deferred_tiles.shader.initialize(tiles_modes);
+			deferred_tiles.shader_version = deferred_tiles.shader.version_create();
+			for (int i = 0; i < DEFERRED_TILES_MAX; i++) {
+				deferred_tiles.pipelines[i] = rd->compute_pipeline_create(deferred_tiles.shader.version_get_shader(deferred_tiles.shader_version, i));
+			}
 		} else {
 			// Kept for the warning printed when a material uses it (see _fill_render_list()).
 			deferred_unsupported_reason = vformat("the %s rendering driver on %s doesn't support it (it needs Vulkan with the geometryShader feature and quad subgroup operations in fragment shaders)", OS::get_singleton()->get_current_rendering_driver_name(), rd->get_device_name()).utf8();
@@ -5959,12 +5933,16 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
-	if (deferred_classify.shader_version.is_valid()) {
-		deferred_classify.pipeline.clear();
-		deferred_classify.shader.version_free(deferred_classify.shader_version);
+	if (deferred_tiles.shader_version.is_valid()) {
+		for (int i = 0; i < DEFERRED_TILES_MAX; i++) {
+			RD::get_singleton()->free_rid(deferred_tiles.pipelines[i]);
+		}
+		deferred_tiles.shader.version_free(deferred_tiles.shader_version);
 	}
-	if (deferred_classify.batch_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(deferred_classify.batch_buffer);
+	for (RID buffer : { deferred_tiles.counts_buffer, deferred_tiles.args_buffer, deferred_tiles.tiles_buffer }) {
+		if (buffer.is_valid()) {
+			RD::get_singleton()->free_rid(buffer);
+		}
 	}
 
 	if (ss_effects != nullptr) {

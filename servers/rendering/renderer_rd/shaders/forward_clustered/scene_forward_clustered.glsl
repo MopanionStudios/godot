@@ -35,13 +35,18 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 
 #CODE : DEFERRED_UNIFORMS
 
-// The resolve draws two triangles covering the screen rectangle of the batch.
+// Must match TILE_SIZE and DRAW_ARGS_STRIDE in deferred_tiles.glsl.
+#define DEFERRED_TILE_SIZE 8.0
+#define DEFERRED_DRAW_ARGS_STRIDE 8u
+
+// The resolve draws a quad (two triangles) over each screen tile where the batch is visible.
 void main() {
 	const vec2 corners[6] = vec2[](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
 	vec2 corner = corners[gl_VertexIndex % 6];
-	// Must match DEFERRED_BATCH_DEPTH in deferred_classify.glsl.
-	float batch_depth = float(min(draw_call.deferred_batch + 1u, 65535u)) / 65535.0;
-	gl_Position = vec4(mix(draw_call.deferred_rect.xy, draw_call.deferred_rect.zw, corner), batch_depth, 1.0);
+	uint offset = deferred_draw_args.data[draw_call.deferred_batch * DEFERRED_DRAW_ARGS_STRIDE + 4u];
+	uint tile = deferred_tiles.data[offset + uint(gl_InstanceIndex)];
+	vec2 pixel = (vec2(tile & 0xFFFFu, tile >> 16u) + corner) * DEFERRED_TILE_SIZE;
+	gl_Position = vec4(pixel * draw_call.deferred_pixel_to_ndc - 1.0, 0.0, 1.0);
 }
 
 #else // !MODE_DEFERRED_RESOLVE
@@ -342,8 +347,6 @@ void main() {
 
 #ifdef MODE_DEFERRED_RESOLVE
 #extension GL_KHR_shader_subgroup_quad : enable
-// Pixels of other batches fail the depth test before the shader runs (there are no depth writes).
-layout(early_fragment_tests) in;
 #endif
 
 #define SHADER_IS_SRGB false
@@ -366,6 +369,15 @@ layout(early_fragment_tests) in;
 #define FRAGMENT_INPUT_FLAT(m_location)
 #define FRAGMENT_OUTPUT(m_location)
 #define DEFERRED_SHADE_LANE deferred_shade_lane
+#ifdef DEFERRED_ANALYTIC_DERIVATIVES
+// Each pixel is shaded on its own, with the derivatives of its own triangle: the material code computes them from
+// its values at the next pixels (see GeneratedCode::deferred_fragment). The 2x2 quad's derivatives mean nothing here,
+// so the engine's own uses get the triangle's derivatives where they matter (decals, texture streaming and specular
+// antialiasing) and zero elsewhere (the level of detail of reflections and fog, which the roughness already picks).
+#define dFdx(m_value) ((m_value) * 0.0)
+#define dFdy(m_value) ((m_value) * 0.0)
+#define fwidth(m_value) ((m_value) * 0.0)
+#endif
 #else
 #define FRAGMENT_INPUT(m_location) layout(location = m_location) in
 #define FRAGMENT_INPUT_FLAT(m_location) layout(location = m_location) in flat
@@ -542,6 +554,37 @@ vec4 weight_attrib = vec4(0.0);
 bool deferred_front_facing = true;
 vec4 deferred_frag_coord = vec4(0.0);
 
+#ifdef DEFERRED_ANALYTIC_DERIVATIVES
+// The varyings at the next pixel to the right (_dsx) and below (_dsy), on the same triangle, which the material code
+// computes its derivatives from (see deferred_setup_triangle()).
+vec3 vertex_interp_dsx;
+vec3 vertex_interp_dsy;
+#ifdef NORMAL_USED
+vec3 normal_interp_dsx;
+vec3 normal_interp_dsy;
+#endif
+#if defined(COLOR_USED)
+vec4 color_interp_dsx;
+vec4 color_interp_dsy;
+#endif
+#ifdef UV_USED
+vec2 uv_interp_dsx;
+vec2 uv_interp_dsy;
+#endif
+#if defined(UV2_USED) || defined(USE_LIGHTMAP)
+vec2 uv2_interp_dsx;
+vec2 uv2_interp_dsy;
+#endif
+#ifdef TANGENT_USED
+vec3 tangent_interp_dsx;
+vec3 tangent_interp_dsy;
+vec3 binormal_interp_dsx;
+vec3 binormal_interp_dsy;
+#endif
+vec4 deferred_frag_coord_dsx = vec4(0.0);
+vec4 deferred_frag_coord_dsy = vec4(0.0);
+#endif
+
 // True when the triangle being evaluated is the one stored in the visibility buffer for this pixel.
 // The other lanes of the quad evaluate the triangle too, so that implicit derivatives stay correct,
 // but they skip the expensive per-pixel work (lights, decals and probes) and their results are dropped.
@@ -586,6 +629,8 @@ vec4 deferred_vertex_position = vec4(0.0);
 
 #ifdef MODE_DEFERRED_VISIBILITY
 layout(location = 0) out uvec2 deferred_visibility_output;
+// The resolve batch: the first render list element of the draw, plus one (see deferred_tiles.glsl).
+layout(location = 1) out uint deferred_batch_output;
 #endif
 
 #ifdef MODE_RENDER_DEPTH
@@ -879,6 +924,37 @@ void fragment_shader(in SceneData scene_data) {
 
 	vec2 screen_uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
 
+#if defined(MODE_DEFERRED_RESOLVE) && defined(DEFERRED_ANALYTIC_DERIVATIVES)
+	// The built-ins at the next pixel to the right and below, for the derivatives of the material code.
+	vec3 vertex_dsx = vertex_interp_dsx;
+	vec3 vertex_dsy = vertex_interp_dsy;
+	vec3 view_highp_dsx = -normalize(vertex_interp_dsx - eye_offset);
+	vec3 view_highp_dsy = -normalize(vertex_interp_dsy - eye_offset);
+#ifdef TANGENT_USED
+	vec3 tangent_dsx = tangent_interp_dsx;
+	vec3 tangent_dsy = tangent_interp_dsy;
+	vec3 binormal_dsx = binormal_interp_dsx;
+	vec3 binormal_dsy = binormal_interp_dsy;
+#else
+	vec3 tangent_dsx = vec3(0.0);
+	vec3 tangent_dsy = vec3(0.0);
+	vec3 binormal_dsx = vec3(0.0);
+	vec3 binormal_dsy = vec3(0.0);
+#endif
+#ifdef NORMAL_USED
+	vec3 normal_highp_dsx = normal_interp_dsx;
+	vec3 normal_highp_dsy = normal_interp_dsy;
+#if defined(DO_SIDE_CHECK)
+	if (!FRAGMENT_FRONT_FACING) {
+		normal_highp_dsx = -normal_highp_dsx;
+		normal_highp_dsy = -normal_highp_dsy;
+	}
+#endif // DO_SIDE_CHECK
+#endif // NORMAL_USED
+	vec2 screen_uv_dsx = (gl_FragCoord.xy + vec2(1.0, 0.0)) * scene_data.screen_pixel_size;
+	vec2 screen_uv_dsy = (gl_FragCoord.xy + vec2(0.0, 1.0)) * scene_data.screen_pixel_size;
+#endif
+
 	float sss_strength = 0.0;
 
 #ifdef ALPHA_SCISSOR_USED
@@ -934,7 +1010,11 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 	{
+#if defined(MODE_DEFERRED_RESOLVE) && defined(DEFERRED_ANALYTIC_DERIVATIVES)
+#CODE : DEFERRED_FRAGMENT
+#else
 #CODE : FRAGMENT
+#endif
 	}
 
 	float roughness = roughness_highp;
@@ -986,8 +1066,13 @@ void fragment_shader(in SceneData scene_data) {
 	if (sc_material_feedback()) {
 		// Instance has materials which require feedback.
 #if !defined(STREAMING_LOD_USED)
+#if defined(MODE_DEFERRED_RESOLVE) && defined(DEFERRED_ANALYTIC_DERIVATIVES)
+		vec2 uv_ddx = uv_interp_dsx - uv_interp;
+		vec2 uv_ddy = uv_interp_dsy - uv_interp;
+#else
 		vec2 uv_ddx = dFdx(uv_interp);
 		vec2 uv_ddy = dFdy(uv_interp);
+#endif
 #endif
 
 		if (!gl_HelperInvocation) {
@@ -1171,8 +1256,13 @@ void fragment_shader(in SceneData scene_data) {
 	uint cluster_z = uint(clamp((-vertex.z / scene_data.z_far) * 32.0, 0.0, 31.0));
 
 	//used for interpolating anything cluster related
+#if defined(MODE_DEFERRED_RESOLVE) && defined(DEFERRED_ANALYTIC_DERIVATIVES)
+	vec3 vertex_ddx = vertex_interp_dsx - vertex_interp;
+	vec3 vertex_ddy = vertex_interp_dsy - vertex_interp;
+#else
 	vec3 vertex_ddx = dFdx(vertex);
 	vec3 vertex_ddy = dFdy(vertex);
+#endif
 
 	{ // process decals
 
@@ -1283,7 +1373,12 @@ void fragment_shader(in SceneData scene_data) {
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
 		//https://www.jp.square-enix.com/tech/library/pdf/ImprovedGeometricSpecularAA.pdf
 		float roughness2 = roughness * roughness;
+#if defined(MODE_DEFERRED_RESOLVE) && defined(DEFERRED_ANALYTIC_DERIVATIVES)
+		// The geometric normal's variation (normal maps aren't differentiated).
+		vec3 dndu = normalize(normal_interp_dsx) - normalize(normal_interp), dndv = normalize(normal_interp_dsy) - normalize(normal_interp);
+#else
 		vec3 dndu = dFdx(normal), dndv = dFdy(normal);
+#endif
 		float variance = scene_data.roughness_limiter_amount * (dot(dndu, dndu) + dot(dndv, dndv));
 		float kernelRoughness2 = min(2.0 * variance, scene_data.roughness_limiter_limit); //limit effect
 		float filteredRoughness2 = min(1.0, roughness2 + kernelRoughness2);
@@ -2857,6 +2952,17 @@ void main() {
 	uint local_id = visibility.x - 1u - draw_call.deferred_id_first; // Zero means empty, which wraps around and fails the range check.
 	bool own = !gl_HelperInvocation && visibility.x != 0u && visibility.x - 1u >= draw_call.deferred_id_first && local_id < draw_call.deferred_id_count;
 
+#ifdef DEFERRED_ANALYTIC_DERIVATIVES
+	// The material takes its derivatives from its own triangle at the next pixels, so each pixel is shaded once, on
+	// its own, whatever its neighbors show: no 2x2 quad shading at triangle edges, nor across foliage cards.
+	if (!own) {
+		discard;
+	}
+	deferred_shade_lane = true;
+	deferred_setup_triangle(local_id, visibility.y);
+	fragment_shader(scene_data_block.data);
+	deferred_store_outputs();
+#else
 	// Triangle key, unique within the batch: the local instance and the primitive.
 	const uint INVALID_KEY = 0xFFFFFFFFu;
 	uvec2 key = own ? uvec2(local_id, visibility.y) : uvec2(INVALID_KEY);
@@ -2900,6 +3006,7 @@ void main() {
 	if (!own) {
 		discard;
 	}
+#endif
 }
 
 #else // !MODE_DEFERRED_RESOLVE
@@ -2924,6 +3031,7 @@ void main() {
 
 #ifdef MODE_DEFERRED_VISIBILITY
 	deferred_visibility_output = uvec2(deferred_id_interp + 1u, uint(gl_PrimitiveID));
+	deferred_batch_output = draw_call.instance_index + 1u;
 #endif
 }
 

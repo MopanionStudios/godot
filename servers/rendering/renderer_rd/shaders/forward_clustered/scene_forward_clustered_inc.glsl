@@ -41,13 +41,11 @@ layout(push_constant, std430) uniform DrawCall {
 	// Mesh surface layout, used to fetch vertex attributes manually (see DEFERRED_SURFACE_* below).
 	uint deferred_vertex_count;
 	uint deferred_surface_format;
-	// Screen-space rectangle covered by the batch in NDC (min.xy, max.xy).
-	vec4 deferred_rect;
-	// Index of the batch: the quad is drawn at its depth, which only passes where the batch is (see deferred_classify.glsl).
+	// Converts pixel coordinates to NDC.
+	vec2 deferred_pixel_to_ndc;
+	// Where the draw arguments of the batch are, with the offset of its tiles (see deferred_tiles.glsl).
 	uint deferred_batch;
 	uint deferred_pad0;
-	uint deferred_pad1;
-	uint deferred_pad2;
 #endif
 }
 draw_call;
@@ -590,6 +588,17 @@ layout(set = 2, binding = 3, std430) restrict readonly buffer DeferredAttributes
 deferred_attributes;
 
 layout(set = 2, binding = 4) uniform utexture2D deferred_visibility_buffer;
+
+// The screen tiles where each batch is visible, and the draw arguments of each batch (see deferred_tiles.glsl).
+layout(set = 2, binding = 5, std430) restrict readonly buffer DeferredTiles {
+	uint data[];
+}
+deferred_tiles;
+
+layout(set = 2, binding = 6, std430) restrict readonly buffer DeferredDrawArgs {
+	uint data[];
+}
+deferred_draw_args;
 
 #endif
 

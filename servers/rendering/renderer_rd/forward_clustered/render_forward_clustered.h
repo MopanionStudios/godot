@@ -38,10 +38,9 @@
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
-#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/forward_clustered/deferred_classify.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/deferred_tiles.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 
 #ifdef METAL_ENABLED
@@ -57,7 +56,7 @@
 #define RB_TEX_VOXEL_GI SNAME("voxel_gi")
 #define RB_TEX_VOXEL_GI_MSAA SNAME("voxel_gi_msaa")
 #define RB_TEX_DEFERRED_VISIBILITY SNAME("deferred_visibility")
-#define RB_TEX_DEFERRED_BATCH_DEPTH SNAME("deferred_batch_depth")
+#define RB_TEX_DEFERRED_BATCH SNAME("deferred_batch")
 
 namespace RendererSceneRenderImplementation {
 
@@ -151,9 +150,9 @@ public:
 		// Deferred texturing: visibility buffer storing (visibility ID + 1, primitive ID) per pixel.
 		void ensure_deferred_visibility();
 		RID get_deferred_visibility() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_VISIBILITY); }
+		// The resolve batch of each pixel, plus one (zero is empty), written by the visibility pass.
+		RID get_deferred_batch() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH); }
 		RID get_deferred_visibility_fb();
-		// The resolve passes render with the batch depth (see deferred_classify.glsl) as their depth attachment.
-		RID get_deferred_batch_depth_fb();
 		RID get_deferred_normal_roughness_fb(bool p_voxel_gi);
 		RID get_deferred_color_fb(uint32_t p_color_pass_flags);
 
@@ -193,16 +192,26 @@ private:
 	RID _setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
 
-	// Deferred texturing: writes the resolve batch of each pixel into a depth buffer.
-	struct DeferredClassify {
-		DeferredClassifyShaderRD shader;
+	// Deferred texturing: lists the screen tiles where each resolve batch is visible (see deferred_tiles.glsl).
+	enum DeferredTilesMode {
+		DEFERRED_TILES_COUNT,
+		DEFERRED_TILES_OFFSETS,
+		DEFERRED_TILES_FILL,
+		DEFERRED_TILES_MAX
+	};
+	static constexpr uint32_t DEFERRED_TILE_SIZE = 8; // Must match TILE_SIZE in deferred_tiles.glsl.
+	static constexpr uint32_t DEFERRED_DRAW_ARGS_STRIDE = 8; // uints per batch, must match DRAW_ARGS_STRIDE there.
+	struct DeferredTiles {
+		DeferredTilesShaderRD shader;
 		RID shader_version;
-		PipelineCacheRD pipeline;
-		RID batch_buffer; // First visibility ID of each batch.
-		uint32_t batch_buffer_size = 0;
-		LocalVector<uint32_t> batch_id_first;
-	} deferred_classify;
-	void _render_deferred_classify(const RenderDataRD *p_render_data, RID p_framebuffer, RID p_visibility_texture);
+		RID pipelines[DEFERRED_TILES_MAX];
+		RID counts_buffer; // Per batch: tiles counted, then the cursor of the fill pass.
+		RID args_buffer; // Per batch: indirect draw arguments, then the offset of its tiles.
+		uint32_t batch_capacity = 0;
+		RID tiles_buffer; // Tiles of every batch, one batch after the other.
+		uint32_t tile_capacity = 0;
+	} deferred_tiles;
+	void _render_deferred_tiles(const RenderDataRD *p_render_data, RID p_batch_texture);
 
 	struct BestFitNormal {
 		BestFitNormalShaderRD shader;
@@ -485,9 +494,9 @@ private:
 			uint32_t id_count;
 			uint32_t vertex_count;
 			uint32_t surface_format;
-			float rect[4];
-			uint32_t batch; // Index of the batch, whose depth the resolve tests for (see deferred_classify.glsl).
-			uint32_t pad[3];
+			float pixel_to_ndc[2];
+			uint32_t batch; // Element index of the batch, where its draw arguments are (see deferred_tiles.glsl).
+			uint32_t pad;
 		};
 
 		struct ShadowPass {
@@ -561,7 +570,6 @@ private:
 	bool _is_surface_deferred_eligible(const GeometryInstanceSurfaceDataCache *p_surface, const char **r_reason) const;
 	void _warn_deferred_fallback(const char *p_reason, bool p_whole_frame);
 	void _render_deferred_resolve(DeferredResolvePass p_pass, const RenderDataRD *p_render_data, RID p_framebuffer, RID p_render_pass_uniform_set, uint32_t p_color_pass_flags, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization, bool p_use_directional_soft_shadows, RID p_visibility_texture);
-	Rect2 _get_deferred_batch_rect(const RenderDataRD *p_render_data, const SceneState::DeferredBatch &p_batch, bool p_full_screen) const;
 
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
 

@@ -256,6 +256,14 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 			gen_code.defines.push_back("#define DEFERRED_TEXTURING_ENABLED\n");
 			gen_code.code["DEFERRED_GLOBALS"] = gen_code.deferred_globals;
 			gen_code.code["DEFERRED_UNIFORMS"] = gen_code.deferred_uniforms;
+			if (!gen_code.deferred_fragment.is_empty()) {
+				// The resolve shades each pixel once, with derivatives of its own triangle instead of the 2x2 quad's.
+				gen_code.code["DEFERRED_FRAGMENT"] = gen_code.deferred_fragment;
+				gen_code.defines.push_back("#define DEFERRED_ANALYTIC_DERIVATIVES\n");
+				print_verbose(vformat("Deferred texturing: shader%s is resolved once per pixel.", path.is_empty() ? String() : " '" + path + "'"));
+			} else {
+				print_verbose(vformat("Deferred texturing: shader%s takes derivatives in its own functions or in light(), so it is resolved per 2x2 pixel quad, once for each triangle in the quad.", path.is_empty() ? String() : " '" + path + "'"));
+			}
 		} else {
 			WARN_PRINT(vformat("Shader%s uses render_mode deferred_texturing, but %s. It will be rendered with regular forward shading instead.", path.is_empty() ? String() : " '" + path + "'", reason));
 		}
@@ -495,16 +503,12 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 			p_pipeline_key.version == PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI ||
 			p_pipeline_key.version == PIPELINE_VERSION_DEFERRED_RESOLVE_COLOR;
 	if (deferred_resolve) {
-		// The resolve draws screen-space quads over the visibility buffer, at the depth of their batch. The depth
-		// attachment holds the batch of each pixel (see deferred_classify.glsl), so the pixels of other batches fail
-		// the depth test before the material runs.
+		// The resolve draws screen-space quads over the tiles of the visibility buffer where its batch is, without
+		// depth testing (see deferred_tiles.glsl).
 		primitive_rd = RD::RENDER_PRIMITIVE_TRIANGLES;
 		raster_state.cull_mode = RD::POLYGON_CULL_DISABLED;
 		raster_state.wireframe = false;
 		depth_stencil_state = RD::PipelineDepthStencilState();
-		depth_stencil_state.enable_depth_test = true;
-		depth_stencil_state.enable_depth_write = false;
-		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_EQUAL;
 	}
 
 	RD::PipelineMultisampleState multisample_state;
@@ -551,8 +555,8 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 				blend_state = RD::PipelineColorBlendState::create_disabled(5);
 				break;
 			case PIPELINE_VERSION_DEFERRED_VISIBILITY:
-				// Visibility ID, tested against and writing to the depth of the depth pre-pass.
-				blend_state = RD::PipelineColorBlendState::create_disabled(1);
+				// Visibility ID and resolve batch, tested against and writing to the depth of the depth pre-pass.
+				blend_state = RD::PipelineColorBlendState::create_disabled(2);
 				break;
 			case PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS:
 				blend_state = blend_state_depth_normal_roughness;
@@ -1044,6 +1048,18 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		// Deferred texturing ignores discard in the resolve, as visibility was already determined.
 		actions.discard_code = "DISCARD_FRAGMENT;";
 		actions.deferred_globals_render_mode = "deferred_texturing";
+		// Built-ins whose values at the next pixel to the right and below the resolve computes, as these names followed
+		// by "_dsx" and "_dsy" (see fragment_shader() in scene_forward_clustered.glsl).
+		actions.deferred_shift_renames["VERTEX"] = "vertex";
+		actions.deferred_shift_renames["NORMAL"] = "normal_highp";
+		actions.deferred_shift_renames["TANGENT"] = "tangent";
+		actions.deferred_shift_renames["BINORMAL"] = "binormal";
+		actions.deferred_shift_renames["UV"] = "uv_interp";
+		actions.deferred_shift_renames["UV2"] = "uv2_interp";
+		actions.deferred_shift_renames["COLOR"] = "color_interp";
+		actions.deferred_shift_renames["VIEW"] = "view_highp";
+		actions.deferred_shift_renames["SCREEN_UV"] = "screen_uv";
+		actions.deferred_shift_renames["FRAGCOORD"] = "deferred_frag_coord";
 
 		compiler.initialize(actions);
 	}
