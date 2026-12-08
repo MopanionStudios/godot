@@ -39,7 +39,9 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 void main() {
 	const vec2 corners[6] = vec2[](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
 	vec2 corner = corners[gl_VertexIndex % 6];
-	gl_Position = vec4(mix(draw_call.deferred_rect.xy, draw_call.deferred_rect.zw, corner), 0.0, 1.0);
+	// Must match DEFERRED_BATCH_DEPTH in deferred_classify.glsl.
+	float batch_depth = float(min(draw_call.deferred_batch + 1u, 65535u)) / 65535.0;
+	gl_Position = vec4(mix(draw_call.deferred_rect.xy, draw_call.deferred_rect.zw, corner), batch_depth, 1.0);
 }
 
 #else // !MODE_DEFERRED_RESOLVE
@@ -340,6 +342,8 @@ void main() {
 
 #ifdef MODE_DEFERRED_RESOLVE
 #extension GL_KHR_shader_subgroup_quad : enable
+// Pixels of other batches fail the depth test before the shader runs (there are no depth writes).
+layout(early_fragment_tests) in;
 #endif
 
 #define SHADER_IS_SRGB false

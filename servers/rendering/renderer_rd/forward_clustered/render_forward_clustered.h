@@ -38,8 +38,10 @@
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
+#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/deferred_classify.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 
 #ifdef METAL_ENABLED
@@ -55,6 +57,7 @@
 #define RB_TEX_VOXEL_GI SNAME("voxel_gi")
 #define RB_TEX_VOXEL_GI_MSAA SNAME("voxel_gi_msaa")
 #define RB_TEX_DEFERRED_VISIBILITY SNAME("deferred_visibility")
+#define RB_TEX_DEFERRED_BATCH_DEPTH SNAME("deferred_batch_depth")
 
 namespace RendererSceneRenderImplementation {
 
@@ -149,7 +152,10 @@ public:
 		void ensure_deferred_visibility();
 		RID get_deferred_visibility() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_VISIBILITY); }
 		RID get_deferred_visibility_fb();
+		// The resolve passes render with the batch depth (see deferred_classify.glsl) as their depth attachment.
+		RID get_deferred_batch_depth_fb();
 		RID get_deferred_normal_roughness_fb(bool p_voxel_gi);
+		RID get_deferred_color_fb(uint32_t p_color_pass_flags);
 
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
@@ -186,6 +192,17 @@ private:
 	void _update_render_base_uniform_set();
 	RID _setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
+
+	// Deferred texturing: writes the resolve batch of each pixel into a depth buffer.
+	struct DeferredClassify {
+		DeferredClassifyShaderRD shader;
+		RID shader_version;
+		PipelineCacheRD pipeline;
+		RID batch_buffer; // First visibility ID of each batch.
+		uint32_t batch_buffer_size = 0;
+		LocalVector<uint32_t> batch_id_first;
+	} deferred_classify;
+	void _render_deferred_classify(const RenderDataRD *p_render_data, RID p_framebuffer, RID p_visibility_texture);
 
 	struct BestFitNormal {
 		BestFitNormalShaderRD shader;
@@ -455,6 +472,8 @@ private:
 			uint32_t id_count = 0;
 		};
 		LocalVector<DeferredBatch> deferred_batches;
+		// Why materials using deferred texturing fall back to forward shading in the current view (nullptr: no warning).
+		const char *deferred_fallback_reason = nullptr;
 
 		// Must match DrawCall in scene_forward_clustered_inc.glsl when MODE_DEFERRED_RESOLVE is defined.
 		struct DeferredResolvePushConstant {
@@ -467,6 +486,8 @@ private:
 			uint32_t vertex_count;
 			uint32_t surface_format;
 			float rect[4];
+			uint32_t batch; // Index of the batch, whose depth the resolve tests for (see deferred_classify.glsl).
+			uint32_t pad[3];
 		};
 
 		struct ShadowPass {
@@ -535,7 +556,10 @@ private:
 	};
 
 	bool deferred_texturing_supported = false;
-	bool _is_surface_deferred_eligible(const GeometryInstanceSurfaceDataCache *p_surface) const;
+	CharString deferred_unsupported_reason = "it is not supported by the rendering device";
+	LocalVector<const char *> deferred_warned_reasons;
+	bool _is_surface_deferred_eligible(const GeometryInstanceSurfaceDataCache *p_surface, const char **r_reason) const;
+	void _warn_deferred_fallback(const char *p_reason, bool p_whole_frame);
 	void _render_deferred_resolve(DeferredResolvePass p_pass, const RenderDataRD *p_render_data, RID p_framebuffer, RID p_render_pass_uniform_set, uint32_t p_color_pass_flags, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization, bool p_use_directional_soft_shadows, RID p_visibility_texture);
 	Rect2 _get_deferred_batch_rect(const RenderDataRD *p_render_data, const SceneState::DeferredBatch &p_batch, bool p_full_screen) const;
 
