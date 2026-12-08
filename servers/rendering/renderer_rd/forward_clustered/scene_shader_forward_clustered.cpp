@@ -495,11 +495,16 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 			p_pipeline_key.version == PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI ||
 			p_pipeline_key.version == PIPELINE_VERSION_DEFERRED_RESOLVE_COLOR;
 	if (deferred_resolve) {
-		// The resolve draws screen-space quads over the visibility buffer, without depth testing.
+		// The resolve draws screen-space quads over the visibility buffer, at the depth of their batch. The depth
+		// attachment holds the batch of each pixel (see deferred_classify.glsl), so the pixels of other batches fail
+		// the depth test before the material runs.
 		primitive_rd = RD::RENDER_PRIMITIVE_TRIANGLES;
 		raster_state.cull_mode = RD::POLYGON_CULL_DISABLED;
 		raster_state.wireframe = false;
 		depth_stencil_state = RD::PipelineDepthStencilState();
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = false;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_EQUAL;
 	}
 
 	RD::PipelineMultisampleState multisample_state;

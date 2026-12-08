@@ -31,6 +31,7 @@
 #include "render_forward_clustered.h"
 
 #include "core/config/project_settings.h"
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -110,18 +111,60 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_visib
 	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, visibility, depth);
 }
 
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_batch_depth_fb() {
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	if (!render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH)) {
+		// The resolve batch of each pixel, as a depth (see deferred_classify.glsl). D16 is supported everywhere.
+		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH, RD::DATA_FORMAT_D16_UNORM, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+	}
+
+	RID batch_depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH);
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, batch_depth);
+}
+
 RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_normal_roughness_fb(bool p_voxel_gi) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_normal_roughness_texture();
 
 	RID normal_roughness = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_NORMAL_ROUGHNESS);
+	RID batch_depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH);
 	if (p_voxel_gi) {
 		ensure_voxelgi();
 		RID voxel_gi = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI);
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness, voxel_gi);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness, voxel_gi, batch_depth);
 	}
 
-	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness);
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness, batch_depth);
+}
+
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_deferred_color_fb(uint32_t p_color_pass_flags) {
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	// The same color attachments as the opaque pass (deferred texturing is not used with MSAA nor multiview), with
+	// the batch depth instead of the scene depth.
+	RID color = render_buffers->get_internal_texture();
+
+	RID specular;
+	if (p_color_pass_flags & COLOR_PASS_FLAG_SEPARATE_SPECULAR) {
+		ensure_specular();
+		specular = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR);
+	}
+
+	RID velocity_buffer;
+	if (p_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) {
+		render_buffers->ensure_velocity();
+		velocity_buffer = render_buffers->get_velocity_buffer(false);
+	}
+
+	RID batch_depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_DEFERRED_BATCH_DEPTH);
+
+	if (render_buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
+		RID vrs_texture = render_buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, batch_depth, vrs_texture);
+	} else {
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, batch_depth);
+	}
 }
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(RendererRD::FSR2Effect *p_effect) {
@@ -1011,33 +1054,63 @@ _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primi
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
-bool RenderForwardClustered::_is_surface_deferred_eligible(const GeometryInstanceSurfaceDataCache *p_surface) const {
+bool RenderForwardClustered::_is_surface_deferred_eligible(const GeometryInstanceSurfaceDataCache *p_surface, const char **r_reason) const {
+	*r_reason = nullptr;
 	if (!(p_surface->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEFERRED_TEXTURING)) {
 		return false;
 	}
 
 	const GeometryInstanceForwardClustered *inst = p_surface->owner;
 	if (inst->mesh_instance.is_valid()) {
-		return false; // Skinning and blend shapes are processed into separate buffers, not supported.
+		// Skinning and blend shapes are processed into separate buffers, not supported.
+		*r_reason = "it is skinned or has blend shapes";
+		return false;
 	}
-	if (inst->base_flags & (INSTANCE_DATA_FLAG_PARTICLES | INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
+	if (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) {
+		*r_reason = "it is drawn by particles";
+		return false;
+	}
+	if (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) {
+		*r_reason = "it is an indirect MultiMesh";
 		return false;
 	}
 	if (p_surface->primitive != RSE::PRIMITIVE_TRIANGLES) {
+		*r_reason = "it is not made of triangles";
 		return false;
 	}
 
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
-	if (!mesh_storage->get_mesh_buffers_as_storage() || !mesh_storage->mesh_surface_has_indices(p_surface->surface) || mesh_storage->mesh_surface_get_vertex_buffer(p_surface->surface).is_null()) {
+	if (!mesh_storage->get_mesh_buffers_as_storage() || mesh_storage->mesh_surface_get_vertex_buffer(p_surface->surface).is_null()) {
+		*r_reason = "its vertex buffer can't be read by the resolve";
+		return false;
+	}
+	if (!mesh_storage->mesh_surface_has_indices(p_surface->surface)) {
+		*r_reason = "it has no index buffer";
 		return false;
 	}
 
 	uint64_t format = mesh_storage->mesh_surface_get_format(p_surface->surface);
 	if (format & RSE::ARRAY_FLAG_USE_2D_VERTICES) {
+		*r_reason = "it has 2D vertices";
 		return false;
 	}
 
 	return true;
+}
+
+void RenderForwardClustered::_warn_deferred_fallback(const char *p_reason, bool p_whole_frame) {
+	// Warn once per reason (they are string literals, except for the device one, which is stored).
+	for (const char *warned : deferred_warned_reasons) {
+		if (warned == p_reason) {
+			return;
+		}
+	}
+	deferred_warned_reasons.push_back(p_reason);
+	if (p_whole_frame) {
+		WARN_PRINT(vformat("Deferred texturing: materials use render_mode deferred_texturing, but %s, so they are rendered with regular forward shading.", p_reason));
+	} else {
+		WARN_PRINT(vformat("Deferred texturing: a mesh uses a material with render_mode deferred_texturing, but %s, so it is rendered with regular forward shading.", p_reason));
+	}
 }
 
 void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_using_deferred_texturing) {
@@ -1269,12 +1342,23 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 
 				bool deferred = false;
 				if (!force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
-					if (p_using_deferred_texturing && _is_surface_deferred_eligible(surf)) {
+					const char *ineligible = nullptr;
+					if (p_using_deferred_texturing && _is_surface_deferred_eligible(surf, &ineligible)) {
 						// Rendered to the visibility buffer and resolved, instead of the depth pre-pass and opaque pass.
 						render_list[RENDER_LIST_DEFERRED].add_element(surf);
 						deferred = true;
 					} else {
 						rl->add_element(surf);
+						if (unlikely(p_render_list == RENDER_LIST_OPAQUE && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEFERRED_TEXTURING))) {
+							// Say why, so that a missing speedup can be explained.
+							if (!p_using_deferred_texturing) {
+								if (scene_state.deferred_fallback_reason != nullptr) {
+									_warn_deferred_fallback(scene_state.deferred_fallback_reason, true);
+								}
+							} else if (ineligible != nullptr) {
+								_warn_deferred_fallback(ineligible, false);
+							}
+						}
 					}
 				}
 
@@ -1954,7 +2038,8 @@ void RenderForwardClustered::_render_deferred_resolve(DeferredResolvePass p_pass
 	RID prev_material_uniform_set;
 	RID prev_deferred_uniform_set;
 
-	for (const SceneState::DeferredBatch &batch : scene_state.deferred_batches) {
+	for (uint32_t batch_index = 0; batch_index < scene_state.deferred_batches.size(); batch_index++) {
+		const SceneState::DeferredBatch &batch = scene_state.deferred_batches[batch_index];
 		const GeometryInstanceSurfaceDataCache *surf = rl.elements[batch.element_index];
 		const RenderElementInfo &element_info = rl.element_info[batch.element_index];
 		const GeometryInstanceForwardClustered *inst = surf->owner;
@@ -2105,11 +2190,47 @@ void RenderForwardClustered::_render_deferred_resolve(DeferredResolvePass p_pass
 		push_constant.rect[1] = rect.position.y;
 		push_constant.rect[2] = rect.position.x + rect.size.x;
 		push_constant.rect[3] = rect.position.y + rect.size.y;
+		push_constant.batch = batch_index;
 
 		rd->draw_list_set_push_constant(draw_list, &push_constant, sizeof(SceneState::DeferredResolvePushConstant));
 		rd->draw_list_draw(draw_list, false, 1, 6);
 	}
 
+	rd->draw_list_end();
+}
+
+void RenderForwardClustered::_render_deferred_classify(const RenderDataRD *p_render_data, RID p_framebuffer, RID p_visibility_texture) {
+	RD *rd = RD::get_singleton();
+	const uint32_t batch_count = scene_state.deferred_batches.size();
+
+	// Without batches, the depth is just cleared: nothing is resolved.
+	if (batch_count > 0) {
+		deferred_classify.batch_id_first.resize(batch_count);
+		for (uint32_t i = 0; i < batch_count; i++) {
+			deferred_classify.batch_id_first[i] = scene_state.deferred_batches[i].id_first;
+		}
+		if (deferred_classify.batch_buffer_size < batch_count) {
+			if (deferred_classify.batch_buffer.is_valid()) {
+				rd->free_rid(deferred_classify.batch_buffer);
+			}
+			deferred_classify.batch_buffer_size = MAX(Math::next_power_of_2(batch_count), 64u);
+			deferred_classify.batch_buffer = rd->storage_buffer_create(deferred_classify.batch_buffer_size * sizeof(uint32_t));
+		}
+		rd->buffer_update(deferred_classify.batch_buffer, 0, batch_count * sizeof(uint32_t), deferred_classify.batch_id_first.ptr());
+	}
+
+	RD::DrawListID draw_list = rd->draw_list_begin(p_framebuffer, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+	if (batch_count > 0) {
+		RID shader = deferred_classify.shader.version_get_shader(deferred_classify.shader_version, 0);
+		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED), p_visibility_texture })),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, deferred_classify.batch_buffer));
+		uint32_t push_constant[4] = { batch_count, 0, 0, 0 };
+		rd->draw_list_bind_render_pipeline(draw_list, deferred_classify.pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer)));
+		rd->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
+		rd->draw_list_set_push_constant(draw_list, push_constant, sizeof(push_constant));
+		rd->draw_list_draw(draw_list, false, 1, 3);
+	}
 	rd->draw_list_end();
 }
 
@@ -2338,6 +2459,19 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			p_render_data->scene_data->view_count == 1 &&
 			rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED &&
 			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+
+	// Why deferred texturing isn't used for this view, when that is worth a warning (reflection probes and debug draw
+	// modes fall back on purpose).
+	scene_state.deferred_fallback_reason = nullptr;
+	if (!using_deferred_texturing && rb_data.is_valid() && !is_reflection_probe) {
+		if (!deferred_texturing_supported) {
+			scene_state.deferred_fallback_reason = deferred_unsupported_reason.get_data();
+		} else if (is_multiview || p_render_data->scene_data->view_count != 1) {
+			scene_state.deferred_fallback_reason = "the viewport uses XR (multiview)";
+		} else if (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
+			scene_state.deferred_fallback_reason = "MSAA 3D is enabled on the viewport (use TAA, FXAA or SMAA instead)";
+		}
+	}
 
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass, false, using_deferred_texturing);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
@@ -2608,6 +2742,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RD::get_singleton()->draw_command_end_label();
 
+		// Tag each pixel with its resolve batch, so the resolve only runs where its batch is visible.
+		RENDER_TIMESTAMP("Classify Deferred Batches");
+		RD::get_singleton()->draw_command_begin_label("Classify Deferred Batches");
+		_render_deferred_classify(p_render_data, rb_data->get_deferred_batch_depth_fb(), rb_data->get_deferred_visibility());
+		RD::get_singleton()->draw_command_end_label();
+
 		if (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI) {
 			// Screen space effects and GI need the normal and roughness of deferred surfaces too.
 			RENDER_TIMESTAMP("Resolve Deferred Normal Roughness");
@@ -2715,7 +2855,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RENDER_TIMESTAMP("Resolve Deferred Color");
 
 			RID deferred_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_DEFERRED, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
-			_render_deferred_resolve(DEFERRED_RESOLVE_COLOR, p_render_data, color_framebuffer, deferred_rp_uniform_set, color_pass_flags, base_specialization, p_render_data->directional_light_soft_shadows, rb_data->get_deferred_visibility());
+			_render_deferred_resolve(DEFERRED_RESOLVE_COLOR, p_render_data, rb_data->get_deferred_color_fb(color_pass_flags), deferred_rp_uniform_set, color_pass_flags, base_specialization, p_render_data->directional_light_soft_shadows, rb_data->get_deferred_visibility());
 
 			RD::get_singleton()->draw_command_end_label();
 		}
@@ -5704,7 +5844,21 @@ RenderForwardClustered::RenderForwardClustered() {
 		if (deferred_texturing_supported) {
 			// The resolve reads vertex attributes and indices from the mesh buffers.
 			RendererRD::MeshStorage::get_singleton()->set_mesh_buffers_as_storage(true);
+
+			Vector<String> classify_modes;
+			classify_modes.push_back("");
+			deferred_classify.shader.initialize(classify_modes);
+			deferred_classify.shader_version = deferred_classify.shader.version_create();
+			// Writes the batch as a depth, always.
+			RD::PipelineDepthStencilState classify_depth;
+			classify_depth.enable_depth_test = true;
+			classify_depth.enable_depth_write = true;
+			classify_depth.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
+			RD::PipelineColorBlendState no_color;
+			deferred_classify.pipeline.setup(deferred_classify.shader.version_get_shader(deferred_classify.shader_version, 0), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), classify_depth, no_color, 0);
 		} else {
+			// Kept for the warning printed when a material uses it (see _fill_render_list()).
+			deferred_unsupported_reason = vformat("the %s rendering driver on %s doesn't support it (it needs Vulkan with the geometryShader feature and quad subgroup operations in fragment shaders)", OS::get_singleton()->get_current_rendering_driver_name(), rd->get_device_name()).utf8();
 			print_verbose("Forward+: Deferred texturing is not supported by this device, materials using it will be rendered with forward shading.");
 		}
 	}
@@ -5805,6 +5959,14 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (deferred_classify.shader_version.is_valid()) {
+		deferred_classify.pipeline.clear();
+		deferred_classify.shader.version_free(deferred_classify.shader_version);
+	}
+	if (deferred_classify.batch_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(deferred_classify.batch_buffer);
+	}
+
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;

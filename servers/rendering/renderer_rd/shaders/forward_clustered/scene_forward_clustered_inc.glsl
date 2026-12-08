@@ -43,6 +43,11 @@ layout(push_constant, std430) uniform DrawCall {
 	uint deferred_surface_format;
 	// Screen-space rectangle covered by the batch in NDC (min.xy, max.xy).
 	vec4 deferred_rect;
+	// Index of the batch: the quad is drawn at its depth, which only passes where the batch is (see deferred_classify.glsl).
+	uint deferred_batch;
+	uint deferred_pad0;
+	uint deferred_pad1;
+	uint deferred_pad2;
 #endif
 }
 draw_call;
