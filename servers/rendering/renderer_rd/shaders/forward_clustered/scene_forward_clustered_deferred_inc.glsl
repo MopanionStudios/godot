@@ -2,7 +2,7 @@
 
 // The visibility pass stores, for every pixel covered by a deferred surface, the visibility ID of the
 // instance (offset by one, zero means empty) and the primitive ID of the triangle. The resolve pass
-// draws a screen-space quad per batch, reconstructs the triangle from the mesh buffers, runs the
+// draws the screen tiles where its batch is visible, reconstructs the triangle from the mesh buffers, runs the
 // material's vertex shader for its three vertices and interpolates the varyings with perspective-correct
 // barycentrics before running the regular fragment shader.
 
@@ -325,6 +325,44 @@ void deferred_setup_triangle(uint p_local, uint p_primitive) {
 	prev_screen_position = DEFERRED_INTERPOLATE(prev_screen_position_v, bary);
 #endif
 	deferred_interpolate_user_varyings(bary);
+
+#ifdef DEFERRED_ANALYTIC_DERIVATIVES
+	// The same triangle at the next pixel to the right and below, which the material code takes derivatives from.
+	vec2 ndc_step = 2.0 * scene_data_block.data.screen_pixel_size;
+	float shifted_determinant;
+	vec3 bary_x = deferred_barycentrics(clip[0], clip[1], clip[2], ndc + vec2(ndc_step.x, 0.0), shifted_determinant);
+	vec3 bary_y = deferred_barycentrics(clip[0], clip[1], clip[2], ndc + vec2(0.0, ndc_step.y), shifted_determinant);
+	vec4 position_x = DEFERRED_INTERPOLATE(clip, bary_x);
+	vec4 position_y = DEFERRED_INTERPOLATE(clip, bary_y);
+	deferred_frag_coord_dsx = vec4(gl_FragCoord.xy + vec2(1.0, 0.0), position_x.z / position_x.w, 1.0 / position_x.w);
+	deferred_frag_coord_dsy = vec4(gl_FragCoord.xy + vec2(0.0, 1.0), position_y.z / position_y.w, 1.0 / position_y.w);
+
+	vertex_interp_dsx = DEFERRED_INTERPOLATE(vertex_v, bary_x);
+	vertex_interp_dsy = DEFERRED_INTERPOLATE(vertex_v, bary_y);
+#ifdef NORMAL_USED
+	normal_interp_dsx = DEFERRED_INTERPOLATE(normal_v, bary_x);
+	normal_interp_dsy = DEFERRED_INTERPOLATE(normal_v, bary_y);
+#endif
+#if defined(COLOR_USED)
+	color_interp_dsx = DEFERRED_INTERPOLATE(color_v, bary_x);
+	color_interp_dsy = DEFERRED_INTERPOLATE(color_v, bary_y);
+#endif
+#ifdef UV_USED
+	uv_interp_dsx = DEFERRED_INTERPOLATE(uv_v, bary_x);
+	uv_interp_dsy = DEFERRED_INTERPOLATE(uv_v, bary_y);
+#endif
+#if defined(UV2_USED) || defined(USE_LIGHTMAP)
+	uv2_interp_dsx = DEFERRED_INTERPOLATE(uv2_v, bary_x);
+	uv2_interp_dsy = DEFERRED_INTERPOLATE(uv2_v, bary_y);
+#endif
+#ifdef TANGENT_USED
+	tangent_interp_dsx = DEFERRED_INTERPOLATE(tangent_v, bary_x);
+	tangent_interp_dsy = DEFERRED_INTERPOLATE(tangent_v, bary_y);
+	binormal_interp_dsx = DEFERRED_INTERPOLATE(binormal_v, bary_x);
+	binormal_interp_dsy = DEFERRED_INTERPOLATE(binormal_v, bary_y);
+#endif
+	deferred_interpolate_user_varyings_shifted(bary_x, bary_y);
+#endif
 
 	global_time = scene_data_block.data.time;
 }

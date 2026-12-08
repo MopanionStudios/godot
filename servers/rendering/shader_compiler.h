@@ -86,6 +86,11 @@ public:
 		String deferred_globals;
 		// Only the texture uniforms of deferred_globals, so that other stages can declare the same material uniform set layout.
 		String deferred_uniforms;
+		// The fragment function for the deferred texturing resolve, which evaluates each pixel on its own: derivatives
+		// (implicit texture LOD, dFdx(), dFdy() and fwidth()) are computed from the values at the next pixel to the
+		// right and below, which every local variable gets in two shadow copies (name_dsx and name_dsy). Empty when
+		// the shader needs the derivatives of a 2x2 pixel quad, for example in its own functions or in light().
+		String deferred_fragment;
 
 		HashMap<String, String> code;
 
@@ -119,6 +124,9 @@ public:
 		String discard_code = "discard;";
 		// When the shader uses this render mode, GeneratedCode::deferred_globals is generated.
 		StringName deferred_globals_render_mode;
+		// For GeneratedCode::deferred_fragment: fragment built-ins whose values at the next pixel to the right and below
+		// exist, as these names followed by "_dsx" and "_dsy". The others are taken as constant across pixels.
+		HashMap<StringName, String> deferred_shift_renames;
 	};
 
 private:
@@ -128,6 +136,19 @@ private:
 
 	void _dump_function_deps(const ShaderLanguage::ShaderNode *p_node, const StringName &p_for_func, const HashMap<StringName, String> &p_func_code, String &r_to_add, HashSet<StringName> &added);
 	String _dump_node_code(const ShaderLanguage::Node *p_node, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions, bool p_assigning, bool p_scope = true);
+
+	// Generating GeneratedCode::deferred_fragment: deferred_shift is 0 for the values at the pixel, 1 and 2 for the
+	// values at the next pixel to the right and below.
+	bool deferred_derivatives = false;
+	bool deferred_derivatives_failed = false;
+	bool deferred_declaring_shadow = false;
+	int deferred_shift = 0;
+	HashSet<StringName> deferred_shadowed;
+	String _deferred_suffix() const { return deferred_shift == 1 ? "_dsx" : "_dsy"; }
+	static bool _deferred_is_shadowed_type(ShaderLanguage::DataType p_type);
+	bool _deferred_writes_shadowed(const ShaderLanguage::Node *p_node) const;
+	bool _uses_quad_derivatives(const ShaderLanguage::Node *p_node, HashSet<StringName> &r_visited) const;
+	String _dump_deferred_shifted(const ShaderLanguage::Node *p_node, int p_shift, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions);
 
 	const ShaderLanguage::ShaderNode *shader = nullptr;
 	const ShaderLanguage::FunctionNode *function = nullptr;
