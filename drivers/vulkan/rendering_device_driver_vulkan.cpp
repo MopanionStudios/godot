@@ -7519,6 +7519,8 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 		case SUPPORTS_FRAGMENT_PRIMITIVE_ID:
 			// Reading PrimitiveId in the fragment stage requires the geometry shader feature (or mesh shaders).
 			return requested_device_features.geometryShader;
+		case SUPPORTS_MULTI_DRAW_INDIRECT:
+			return requested_device_features.multiDrawIndirect && requested_device_features.drawIndirectFirstInstance;
 		default:
 			return false;
 	}

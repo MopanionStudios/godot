@@ -28,6 +28,10 @@ layout(push_constant, std430) uniform DrawCall {
 	uint uv_offset;
 	uint multimesh_motion_vectors_current_offset;
 	uint multimesh_motion_vectors_previous_offset;
+	// Meshlet draws (see meshlet_cull.glsl): the number of meshlet chunks of each instance, and the number of draws
+	// of each culling phase. Zero for regular draws.
+	uint meshlet_chunks;
+	uint meshlet_phase_stride;
 #ifdef UBERSHADER
 	uint sc_packed_0;
 	uint sc_packed_1;
@@ -45,6 +49,10 @@ layout(push_constant, std430) uniform DrawCall {
 	vec2 deferred_pixel_to_ndc;
 	// Where the draw arguments of the batch are, with the offset of its tiles (see deferred_tiles.glsl).
 	uint deferred_batch;
+	// Meshlet batches: the first draw of the batch in the meshlet draw buffer.
+	uint deferred_meshlet_command_base;
+	// Regular batches: the first index of the LOD in the index buffer.
+	uint deferred_index_offset;
 	uint deferred_pad0;
 #endif
 }
@@ -182,7 +190,9 @@ layout(constant_id = 2) const bool sc_emulate_point_size = false;
 #else
 
 #define VERTEX_INDEX gl_VertexIndex
-#define INSTANCE_INDEX gl_InstanceIndex
+// Meshlet draws use the first instance to tell their draws apart (see meshlet_cull.glsl):
+// every instance has meshlet_chunks draws in each culling phase.
+#define INSTANCE_INDEX (draw_call.meshlet_chunks != 0u ? int((uint(gl_InstanceIndex) % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks) : gl_InstanceIndex)
 
 #endif
 
@@ -599,6 +609,12 @@ layout(set = 2, binding = 6, std430) restrict readonly buffer DeferredDrawArgs {
 	uint data[];
 }
 deferred_draw_args;
+
+// The meshlet draws, to find where the triangles of meshlet batches were copied (see meshlet_cull.glsl).
+layout(set = 2, binding = 7, std430) restrict readonly buffer DeferredMeshletCommands {
+	uint data[];
+}
+deferred_meshlet_commands;
 
 #endif
 

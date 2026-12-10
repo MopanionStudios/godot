@@ -3285,6 +3285,22 @@
 			[b]Note:[/b] [member rendering/mesh_lod/lod_change/threshold_pixels] does not affect [GeometryInstance3D] visibility ranges (also known as "manual" LOD or hierarchical LOD).
 			[b]Note:[/b] This property is only read when the project starts. To adjust the automatic LOD threshold at runtime, set [member Viewport.mesh_lod_threshold] on the root [Viewport].
 		</member>
+		<member name="rendering/meshlets/enabled" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], the triangles of meshes with at least [member rendering/meshlets/min_triangles] triangles are split into meshlets (small clusters of up to 124 triangles) when they are loaded, and the Forward+ renderer culls these meshlets on the GPU before drawing them: meshlets outside of the view, facing away from the camera, or hidden behind other geometry are not drawn. This saves vertex processing on high poly meshes that are only partly visible. Every LOD of a mesh is split into its own meshlets, so meshlets also work with mesh LOD.
+			Meshlets are only used for opaque surfaces of [MeshInstance3D] nodes (not [MultiMesh], particles, skinned meshes or meshes with blend shapes), drawn in the main view (not in shadows, reflection probes, or with XR), and whose material doesn't change [code]VERTEX[/code] or [code]POSITION[/code] in its vertex shader.
+			[b]Note:[/b] Only supported by the Forward+ renderer, on devices that support multi-draw indirect with a first instance. Changing this setting requires restarting the application.
+		</member>
+		<member name="rendering/meshlets/min_triangles" type="int" setter="" getter="" default="512">
+			The minimum number of triangles of a mesh surface for it to be split into meshlets (see [member rendering/meshlets/enabled]). Smaller meshes are culled as a whole, which is enough for them.
+			[b]Note:[/b] Changing this setting requires restarting the application.
+		</member>
+		<member name="rendering/meshlets/occlusion_culling" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], meshlets (see [member rendering/meshlets/enabled]) that are hidden behind other geometry are not drawn. Occlusion is tested in two phases: first against the depth of the previous frame, then the meshlets that were hidden are tested again against the depth of the meshlets drawn in the first phase, so geometry that comes into view is never missing. No [OccluderInstance3D] nodes need to be baked.
+			[b]Note:[/b] Requires the depth pre-pass (see [member rendering/driver/depth_prepass/enable]), and isn't done with MSAA 3D.
+		</member>
+		<member name="rendering/meshlets/print_statistics" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], prints the number of meshlets and triangles culled in the main view about once per second. This is meant for debugging: it waits for the GPU to finish rendering every time it prints, which is slow.
+		</member>
 		<member name="rendering/occlusion_culling/bvh_build_quality" type="int" setter="" getter="" default="2">
 			The [url=https://en.wikipedia.org/wiki/Bounding_volume_hierarchy]Bounding Volume Hierarchy[/url] quality to use when rendering the occlusion culling buffer. Higher values will result in more accurate occlusion culling, at the cost of higher CPU usage. See also [member rendering/occlusion_culling/occlusion_rays_per_thread].
 			[b]Note:[/b] This property is only read when the project starts. To adjust the BVH build quality at runtime, use [method RenderingServer.viewport_set_occlusion_culling_build_quality].

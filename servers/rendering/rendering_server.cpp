@@ -3798,6 +3798,11 @@ void RenderingServer::init() {
 
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/occlusion_rays_per_thread", PROPERTY_HINT_RANGE, "1,2048,1,or_greater"), 512);
 
+	GLOBAL_DEF_RST("rendering/meshlets/enabled", true);
+	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/meshlets/min_triangles", PROPERTY_HINT_RANGE, "1,65536,1,or_greater"), 512);
+	GLOBAL_DEF("rendering/meshlets/occlusion_culling", true);
+	GLOBAL_DEF("rendering/meshlets/print_statistics", false);
+
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/glow/upscale_mode", PROPERTY_HINT_ENUM, "Linear (Fast),Bicubic (Slow)"), 1);
 	GLOBAL_DEF("rendering/environment/glow/upscale_mode.mobile", 0);
 

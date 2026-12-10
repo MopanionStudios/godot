@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/hash_set.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
@@ -69,6 +70,55 @@ private:
 	RID default_rd_storage_buffer;
 
 	bool mesh_buffers_as_storage = false;
+
+	/* Meshlets */
+
+public:
+	// One meshlet as stored on the GPU, must match Meshlet in meshlet_cull.glsl.
+	struct MeshletData {
+		float center[3];
+		float radius;
+		uint32_t cone; // Axis (xyz) and cutoff (w), as snorm8. A cutoff of 127 means it can't be backface culled.
+		uint32_t first_index; // Position of the first index in the surface's index pool.
+		uint32_t index_count;
+		uint32_t pad;
+	};
+	static_assert(sizeof(MeshletData) == 32);
+
+	enum MeshletIndexPool {
+		MESHLET_INDEX_POOL_16,
+		MESHLET_INDEX_POOL_32,
+		MESHLET_INDEX_POOL_MAX,
+	};
+
+private:
+	// The indices and meshlets of all surfaces that are split into meshlets live in shared buffers, so the meshlet
+	// culling pass can read the triangles of every surface with a single dispatch.
+	struct MeshletPool {
+		RID buffer;
+		uint32_t element_size = 0;
+		uint32_t capacity = 0; // In elements.
+		uint32_t used = 0; // Elements up to the highest allocation.
+		struct Range {
+			uint32_t offset = 0;
+			uint32_t size = 0;
+		};
+		LocalVector<Range> free_ranges; // Sorted by offset.
+		bool is_index = false;
+		RD::IndexBufferFormat index_format = RD::INDEX_BUFFER_FORMAT_UINT32;
+	};
+
+	bool meshlets_enabled = false;
+	uint32_t meshlet_min_triangles = 256;
+	uint64_t meshlet_pool_max_bytes = 0;
+	MeshletPool meshlet_index_pools[MESHLET_INDEX_POOL_MAX];
+	MeshletPool meshlet_data_pool;
+	uint64_t meshlet_pools_version = 1;
+
+	bool _meshlet_pool_alloc(MeshletPool &p_pool, uint32_t p_count, uint32_t &r_offset);
+	void _meshlet_pool_free(MeshletPool &p_pool, uint32_t p_offset, uint32_t p_count);
+	bool _meshlet_pool_grow(MeshletPool &p_pool, uint32_t p_min_capacity);
+	void _meshlet_pool_update_index_arrays(MeshletIndexPool p_pool);
 
 	/* Mesh */
 
@@ -153,6 +203,18 @@ private:
 			uint64_t particles_render_pass = 0;
 
 			RID uniform_set;
+
+			// Meshlets: when meshlet_lods is set, the indices of all LODs live in a shared index pool (see MeshletPool),
+			// ordered so that every meshlet is a contiguous range, and index_buffer/lods[].index_buffer are the pool.
+			struct MeshletLOD {
+				uint32_t index_offset = 0; // In the index pool.
+				uint32_t meshlet_offset = 0; // In the meshlet pool.
+				uint32_t meshlet_count = 0;
+			};
+			MeshletLOD *meshlet_lods = nullptr; // lod_count + 1 entries.
+			MeshletIndexPool meshlet_index_pool = MESHLET_INDEX_POOL_16;
+			uint32_t meshlet_index_range[2] = {}; // Offset and size of all the indices of the surface in the pool.
+			uint32_t meshlet_data_range[2] = {}; // Offset and size of all the meshlets of the surface in the pool.
 		};
 
 		uint32_t blend_shape_count = 0;
@@ -181,6 +243,10 @@ private:
 	};
 
 	mutable RID_Owner<Mesh, true> mesh_owner;
+
+	// Surfaces whose indices are in a meshlet pool.
+	HashSet<Mesh::Surface *> meshlet_surfaces;
+	bool _mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_data, bool p_index_16);
 
 	/* Mesh Instance API */
 
@@ -505,6 +571,11 @@ public:
 		}
 	}
 
+	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_index_count(void *p_surface, uint32_t p_lod) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return p_lod == 0 ? s->index_count : s->lods[p_lod - 1].index_count;
+	}
+
 	_FORCE_INLINE_ RID mesh_surface_get_index_array(void *p_surface, uint32_t p_lod) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 
@@ -547,6 +618,37 @@ public:
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->index_count > 0;
 	}
+
+	// First index of a LOD in the buffer returned by mesh_surface_get_index_buffer(), non-zero for surfaces in a meshlet pool.
+	_FORCE_INLINE_ uint32_t mesh_surface_get_index_offset(void *p_surface, uint32_t p_lod) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->meshlet_lods ? s->meshlet_lods[p_lod].index_offset : 0;
+	}
+
+	// The meshlets of a LOD of a surface, in the meshlet pool. Returns false if the surface has no meshlets.
+	_FORCE_INLINE_ bool mesh_surface_get_meshlets(void *p_surface, uint32_t p_lod, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, MeshletIndexPool &r_index_pool) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		if (!s->meshlet_lods || p_lod > s->lod_count) {
+			return false;
+		}
+		r_meshlet_offset = s->meshlet_lods[p_lod].meshlet_offset;
+		r_meshlet_count = s->meshlet_lods[p_lod].meshlet_count;
+		r_index_pool = s->meshlet_index_pool;
+		return r_meshlet_count > 0;
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_has_meshlets(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->meshlet_lods != nullptr;
+	}
+
+	// Splits the surfaces created from now on into meshlets (see MeshletBuilder), when they have enough triangles.
+	void set_meshlets_enabled(bool p_enable, uint32_t p_min_triangles);
+	bool get_meshlets_enabled() const { return meshlets_enabled; }
+	// Buffers of the meshlet pools, they change when a pool grows (and get_meshlet_pools_version() is incremented).
+	RID meshlet_get_index_pool(MeshletIndexPool p_pool) const { return meshlet_index_pools[p_pool].buffer; }
+	RID meshlet_get_data_pool() const { return meshlet_data_pool.buffer; }
+	uint64_t meshlet_get_pools_version() const { return meshlet_pools_version; }
 
 	// When enabled, vertex, attribute and index buffers of new surfaces can also be bound as storage buffers.
 	void set_mesh_buffers_as_storage(bool p_enable) { mesh_buffers_as_storage = p_enable; }

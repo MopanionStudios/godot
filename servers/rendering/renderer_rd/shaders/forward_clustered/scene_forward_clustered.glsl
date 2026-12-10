@@ -235,7 +235,12 @@ void main() {
 
 #ifdef MODE_DEFERRED_VISIBILITY
 	// Instances of a multimesh share the instance data, so they are told apart by their index.
-	deferred_id_interp = instances.data[instance_index].deferred_id_base + (sc_multimesh() ? uint(INSTANCE_INDEX) : 0u);
+	// Meshlet draws get an ID per draw (see meshlet_cull.glsl), so the resolve knows where their triangles are.
+	if (draw_call.meshlet_chunks != 0u) {
+		deferred_id_interp = instances.data[instance_index].deferred_id_base + uint(gl_InstanceIndex);
+	} else {
+		deferred_id_interp = instances.data[instance_index].deferred_id_base + (sc_multimesh() ? uint(INSTANCE_INDEX) : 0u);
+	}
 #endif
 
 #ifdef MOTION_VECTORS

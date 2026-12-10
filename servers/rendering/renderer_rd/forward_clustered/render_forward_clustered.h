@@ -42,6 +42,8 @@
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/deferred_tiles.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/meshlet_cull.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/meshlet_hzb.glsl.gen.h"
 
 #ifdef METAL_ENABLED
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
@@ -156,6 +158,18 @@ public:
 		RID get_deferred_normal_roughness_fb(bool p_voxel_gi);
 		RID get_deferred_color_fb(uint32_t p_color_pass_flags);
 
+		// Meshlet culling: the farthest depth pyramid of the last early pass, and the view projection it was rendered with.
+		// It's a buffer with every level one after the other (see meshlet_hzb.glsl), so its use is tracked as a whole.
+		static constexpr uint32_t MESHLET_HZB_MAX_LEVELS = 16;
+		void ensure_meshlet_hzb();
+		RID meshlet_hzb_buffer;
+		Size2i meshlet_hzb_size;
+		uint32_t meshlet_hzb_levels = 0;
+		uint32_t meshlet_hzb_level_offsets[MESHLET_HZB_MAX_LEVELS] = {};
+		Size2i meshlet_hzb_level_sizes[MESHLET_HZB_MAX_LEVELS];
+		Projection meshlet_hzb_view_projection;
+		bool meshlet_hzb_valid = false;
+
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
@@ -255,6 +269,129 @@ private:
 	struct GeometryInstanceSurfaceDataCache;
 	struct RenderElementInfo;
 
+	/* Meshlet culling */
+
+	// Elements whose mesh is split into meshlets get their meshlets culled on the GPU before the depth pre-pass
+	// (see meshlet_cull.glsl). The triangles of the visible meshlets are copied to a single index buffer, and every chunk
+	// of up to 64 meshlets of every instance gets an indirect draw. Occlusion culling is done in two phases: early
+	// against the depth of the previous frame, then late against the depth of the early draws, for the meshlets that
+	// were occluded in the early phase.
+	enum MeshletMode {
+		MESHLET_MODE_OFF, // Regular draws only, meshlets are not used.
+		MESHLET_MODE_EARLY, // Regular draws, and the early draws of meshlet elements.
+		MESHLET_MODE_LATE, // The late draws of meshlet elements only.
+		MESHLET_MODE_ALL, // Regular draws, and both draws of meshlet elements.
+	};
+
+	static constexpr uint32_t MESHLET_CHUNK_SIZE = 64; // Must match CHUNK_SIZE in meshlet_cull.glsl.
+	static constexpr uint32_t MESHLET_COMMAND_STRIDE = 5; // VkDrawIndexedIndirectCommand.
+
+	// A group of instances drawn together (an element and its repeats). Its draws are, in order: the early draws
+	// of every chunk of every instance, then the late ones.
+	struct MeshletGroup {
+		uint32_t element = 0; // First element of the group in its render list.
+		uint32_t command_base = 0;
+		uint32_t chunks = 0; // Per instance.
+		uint32_t instances = 0;
+	};
+
+	// Must match Job in meshlet_cull.glsl.
+	struct MeshletJob {
+		uint32_t instance_index;
+		uint32_t meshlet_offset;
+		uint32_t count_and_flags;
+		uint32_t command;
+		uint32_t first_instance;
+		uint32_t phase_stride;
+		uint32_t pad[2];
+	};
+
+	enum {
+		MESHLET_JOB_FLAG_INDEX_16 = 1 << 8,
+		MESHLET_JOB_FLAG_CONE_CULL = 1 << 9,
+	};
+
+	// Must match Params in meshlet_cull.glsl.
+	struct MeshletCullParams {
+		float view_projection[16];
+		float occlusion_view_projection[16];
+		float frustum_planes[6][4];
+		float camera_position[4];
+		float camera_forward[4];
+		uint32_t hzb_levels[16][4]; // Offset, width and height of every level.
+		float hzb_size[2];
+		uint32_t hzb_level_count;
+		uint32_t flags;
+		uint32_t index_capacity;
+		uint32_t pad[3];
+	};
+
+	enum {
+		MESHLET_CULL_FLAG_OCCLUSION = 1 << 0,
+		MESHLET_CULL_FLAG_ORTHOGONAL = 1 << 1,
+		MESHLET_CULL_FLAG_STATS = 1 << 2,
+	};
+
+	enum {
+		MESHLET_STATE_INDEX_COUNT,
+		MESHLET_STATE_VISIBLE_EARLY,
+		MESHLET_STATE_VISIBLE_LATE,
+		MESHLET_STATE_CULLED_FRUSTUM,
+		MESHLET_STATE_CULLED_CONE,
+		MESHLET_STATE_OCCLUDED_EARLY,
+		MESHLET_STATE_OCCLUDED_LATE,
+		MESHLET_STATE_OVERFLOW,
+		MESHLET_STATE_MAX,
+	};
+
+	struct MeshletCulling {
+		bool supported = false;
+		bool enabled = false;
+		bool occlusion_enabled = true;
+		bool print_stats = false;
+		uint64_t max_indices = 0;
+
+		MeshletCullShaderRD cull_shader;
+		RID cull_shader_version;
+		RID cull_pipelines[2]; // Early, late.
+
+		MeshletHzbShaderRD hzb_shader;
+		RID hzb_shader_version;
+		RID hzb_pipelines[2]; // From depth, downsample.
+
+		RID job_buffer;
+		uint32_t job_capacity = 0;
+		RID command_buffer;
+		uint32_t command_capacity = 0;
+		RID index_buffer; // 32-bit, also bound as a storage buffer.
+		RID index_array;
+		uint32_t index_capacity = 0;
+		RID pending_buffer;
+		uint32_t pending_capacity = 0;
+		RID state_buffer;
+		RID params_buffers[2]; // Early, late.
+		RID dummy_hzb;
+
+		// Filled when filling the instance data of the main view.
+		bool collecting = false;
+		bool reverse_cull = false;
+		LocalVector<MeshletJob> jobs;
+		uint32_t list_job_range[2][2] = {}; // Opaque and deferred lists: first job and count.
+		uint32_t command_count = 0;
+		uint64_t index_count = 0; // Worst case.
+
+		// State of the current frame.
+		bool active = false;
+		bool occlusion = false;
+	} meshlets;
+
+	bool _is_surface_meshlet_eligible(const GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_lod, bool p_depth_pass_shared, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, uint32_t &r_flags) const;
+	void _setup_meshlet_groups(RenderListType p_render_list, uint32_t p_element_count);
+	void _meshlet_cull(const RenderDataRD *p_render_data, bool p_late);
+	void _meshlet_build_hzb(const RenderDataRD *p_render_data);
+	void _meshlet_init();
+	void _meshlet_free();
+
 	struct RenderListParameters {
 		GeometryInstanceSurfaceDataCache **elements = nullptr;
 		RenderElementInfo *element_info = nullptr;
@@ -274,6 +411,10 @@ private:
 		bool use_directional_soft_shadow = false;
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
+		// Meshlet culling: which draws of the elements culled with meshlets are made (see MeshletMode).
+		MeshletMode meshlet_mode = MESHLET_MODE_OFF;
+		const uint32_t *meshlet_group = nullptr; // Per element.
+		const MeshletGroup *meshlet_groups = nullptr;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -375,6 +516,8 @@ private:
 			uint32_t uv_offset; //packed
 			uint32_t multimesh_motion_vectors_current_offset;
 			uint32_t multimesh_motion_vectors_previous_offset;
+			uint32_t meshlet_chunks; // Meshlet draws only (see meshlet_cull.glsl).
+			uint32_t meshlet_phase_stride;
 			PushConstantUbershader ubershader;
 		};
 
@@ -490,12 +633,16 @@ private:
 			uint32_t uv_offset;
 			uint32_t multimesh_motion_vectors_current_offset;
 			uint32_t multimesh_motion_vectors_previous_offset;
+			uint32_t meshlet_chunks;
+			uint32_t meshlet_phase_stride;
 			uint32_t id_first;
 			uint32_t id_count;
 			uint32_t vertex_count;
 			uint32_t surface_format;
 			float pixel_to_ndc[2];
 			uint32_t batch; // Element index of the batch, where its draw arguments are (see deferred_tiles.glsl).
+			uint32_t meshlet_command_base; // Meshlet batches: their first draw in the meshlet draw buffer.
+			uint32_t index_offset; // Regular batches: first index of the LOD in the index buffer.
 			uint32_t pad;
 		};
 
@@ -780,10 +927,15 @@ private:
 	struct RenderList {
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;
 		LocalVector<RenderElementInfo> element_info;
+		// Meshlet culling: the group of each element in meshlet_groups, or UINT32_MAX.
+		LocalVector<uint32_t> meshlet_group;
+		LocalVector<MeshletGroup> meshlet_groups;
 
 		void clear() {
 			elements.clear();
 			element_info.clear();
+			meshlet_group.clear();
+			meshlet_groups.clear();
 		}
 
 		//should eventually be replaced by radix

@@ -168,6 +168,14 @@ vec3 deferred_barycentrics(vec4 p_clip0, vec4 p_clip1, vec4 p_clip2, vec2 p_ndc,
 // Sets up all varyings (built-in and user ones) for the given triangle as seen from the current pixel.
 // p_local is the instance relative to the batch, p_primitive the triangle index within the draw.
 void deferred_setup_triangle(uint p_local, uint p_primitive) {
+	// Position of the first index of the triangle.
+	uint first_index = draw_call.deferred_index_offset + p_primitive * 3u;
+	if (draw_call.meshlet_chunks != 0u) {
+		// Meshlet batches have one ID per draw, and the triangles of each draw were copied to the meshlet index buffer.
+		first_index = deferred_meshlet_commands.data[(draw_call.deferred_meshlet_command_base + p_local) * 5u + 2u] + p_primitive * 3u;
+		p_local = (p_local % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks;
+	}
+
 	// Same as gl_InstanceIndex in the regular passes: the instance within the multimesh,
 	// or the repeat within a group of instanced draws.
 	uint instance_index = draw_call.instance_index;
@@ -204,7 +212,7 @@ void deferred_setup_triangle(uint p_local, uint p_primitive) {
 	vec3 compressed_aabb_size = instances.data[instance_index].compressed_aabb_size_pad;
 
 	for (uint v = 0; v < 3; v++) {
-		uint vertex_index = deferred_read_index(p_primitive * 3u + v);
+		uint vertex_index = deferred_read_index(first_index + v);
 		deferred_vertex_index = int(vertex_index);
 
 		vec4 vertex_in;

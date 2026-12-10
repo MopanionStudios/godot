@@ -1040,6 +1040,8 @@ public:
 		SUPPORTS_GPU_MAPPABLE_BUFFER,
 		// gl_PrimitiveID can be read in fragment shaders without a geometry shader stage (used by deferred texturing).
 		SUPPORTS_FRAGMENT_PRIMITIVE_ID,
+		// Indexed indirect draws with several draws per call, and a first instance (used by meshlet culling).
+		SUPPORTS_MULTI_DRAW_INDIRECT,
 	};
 
 	enum SubgroupOperations {

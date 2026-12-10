@@ -30,6 +30,7 @@
 
 #include "mesh_storage.h"
 
+#include "servers/rendering/meshlet_builder.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -197,7 +198,334 @@ MeshStorage::~MeshStorage() {
 
 	RD::get_singleton()->free_rid(default_rd_storage_buffer);
 
+	for (MeshletPool &pool : meshlet_index_pools) {
+		if (pool.buffer.is_valid()) {
+			RD::get_singleton()->free_rid(pool.buffer);
+		}
+	}
+	if (meshlet_data_pool.buffer.is_valid()) {
+		RD::get_singleton()->free_rid(meshlet_data_pool.buffer);
+	}
+
 	singleton = nullptr;
+}
+
+/* MESHLETS */
+
+void MeshStorage::set_meshlets_enabled(bool p_enable, uint32_t p_min_triangles) {
+	meshlets_enabled = p_enable && MeshletBuilder::is_available();
+	meshlet_min_triangles = MAX(p_min_triangles, 1u);
+
+	// Every device can bind storage buffers of at least 128 MiB.
+	meshlet_pool_max_bytes = 128u * 1024u * 1024u;
+
+	meshlet_index_pools[MESHLET_INDEX_POOL_16].element_size = sizeof(uint16_t);
+	meshlet_index_pools[MESHLET_INDEX_POOL_16].is_index = true;
+	meshlet_index_pools[MESHLET_INDEX_POOL_16].index_format = RD::INDEX_BUFFER_FORMAT_UINT16;
+	meshlet_index_pools[MESHLET_INDEX_POOL_32].element_size = sizeof(uint32_t);
+	meshlet_index_pools[MESHLET_INDEX_POOL_32].is_index = true;
+	meshlet_index_pools[MESHLET_INDEX_POOL_32].index_format = RD::INDEX_BUFFER_FORMAT_UINT32;
+	meshlet_data_pool.element_size = sizeof(MeshletData);
+
+	// Create the buffers right away, so they can always be bound.
+	for (MeshletPool &pool : meshlet_index_pools) {
+		if (meshlets_enabled && pool.buffer.is_null()) {
+			_meshlet_pool_grow(pool, 1);
+		}
+	}
+	if (meshlets_enabled && meshlet_data_pool.buffer.is_null()) {
+		_meshlet_pool_grow(meshlet_data_pool, 1);
+	}
+}
+
+bool MeshStorage::_meshlet_pool_grow(MeshletPool &p_pool, uint32_t p_min_capacity) {
+	const uint64_t max_elements = meshlet_pool_max_bytes / p_pool.element_size;
+	if (p_min_capacity > max_elements) {
+		return false;
+	}
+
+	uint64_t capacity = MAX(uint64_t(p_pool.capacity) * 2, uint64_t(p_pool.is_index ? (1u << 20) : (1u << 14)));
+	capacity = MIN(MAX(capacity, uint64_t(p_min_capacity)), max_elements);
+	// Index pools are also read as 32-bit words.
+	capacity = (capacity + 1) & ~uint64_t(1);
+
+	RD *rd = RD::get_singleton();
+	RID new_buffer;
+	if (p_pool.is_index) {
+		new_buffer = rd->index_buffer_create(capacity, p_pool.index_format, Vector<uint8_t>(), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+	} else {
+		new_buffer = rd->storage_buffer_create(capacity * p_pool.element_size);
+	}
+	ERR_FAIL_COND_V(new_buffer.is_null(), false);
+
+	if (p_pool.buffer.is_valid()) {
+		if (p_pool.used > 0) {
+			rd->buffer_copy(p_pool.buffer, new_buffer, 0, 0, p_pool.used * p_pool.element_size);
+		}
+		// Also frees the index arrays created from it, they are created again below.
+		rd->free_rid(p_pool.buffer);
+	}
+
+	p_pool.buffer = new_buffer;
+	p_pool.capacity = capacity;
+	meshlet_pools_version++;
+
+	for (uint32_t i = 0; i < MESHLET_INDEX_POOL_MAX; i++) {
+		if (&meshlet_index_pools[i] == &p_pool) {
+			_meshlet_pool_update_index_arrays(MeshletIndexPool(i));
+		}
+	}
+	return true;
+}
+
+void MeshStorage::_meshlet_pool_update_index_arrays(MeshletIndexPool p_pool) {
+	RD *rd = RD::get_singleton();
+	const RID buffer = meshlet_index_pools[p_pool].buffer;
+
+	for (Mesh::Surface *s : meshlet_surfaces) {
+		if (s->meshlet_index_pool != p_pool) {
+			continue;
+		}
+		s->index_buffer = buffer;
+		s->index_array = rd->index_array_create(buffer, s->meshlet_lods[0].index_offset, s->index_count);
+		for (uint32_t i = 0; i < s->lod_count; i++) {
+			s->lods[i].index_buffer = buffer;
+			s->lods[i].index_array = rd->index_array_create(buffer, s->meshlet_lods[i + 1].index_offset, s->lods[i].index_count);
+		}
+	}
+}
+
+bool MeshStorage::_meshlet_pool_alloc(MeshletPool &p_pool, uint32_t p_count, uint32_t &r_offset) {
+	if (p_count == 0) {
+		r_offset = 0;
+		return true;
+	}
+
+	// First fit in the free ranges.
+	for (uint32_t i = 0; i < p_pool.free_ranges.size(); i++) {
+		MeshletPool::Range &range = p_pool.free_ranges[i];
+		if (range.size >= p_count) {
+			r_offset = range.offset;
+			range.offset += p_count;
+			range.size -= p_count;
+			if (range.size == 0) {
+				p_pool.free_ranges.remove_at(i);
+			}
+			return true;
+		}
+	}
+
+	// Otherwise at the end, growing the pool if needed.
+	if (uint64_t(p_pool.used) + p_count > p_pool.capacity) {
+		if (!_meshlet_pool_grow(p_pool, p_pool.used + p_count)) {
+			return false;
+		}
+	}
+	r_offset = p_pool.used;
+	p_pool.used += p_count;
+	return true;
+}
+
+void MeshStorage::_meshlet_pool_free(MeshletPool &p_pool, uint32_t p_offset, uint32_t p_count) {
+	if (p_count == 0) {
+		return;
+	}
+
+	if (p_offset + p_count == p_pool.used) {
+		// Give back the end of the pool, and the free range just before it if any.
+		p_pool.used = p_offset;
+		if (!p_pool.free_ranges.is_empty()) {
+			MeshletPool::Range &last = p_pool.free_ranges[p_pool.free_ranges.size() - 1];
+			if (last.offset + last.size == p_pool.used) {
+				p_pool.used = last.offset;
+				p_pool.free_ranges.remove_at(p_pool.free_ranges.size() - 1);
+			}
+		}
+		return;
+	}
+
+	// Insert sorted, merging with the neighbors.
+	uint32_t pos = 0;
+	while (pos < p_pool.free_ranges.size() && p_pool.free_ranges[pos].offset < p_offset) {
+		pos++;
+	}
+	MeshletPool::Range range;
+	range.offset = p_offset;
+	range.size = p_count;
+	p_pool.free_ranges.insert(pos, range);
+
+	if (pos + 1 < p_pool.free_ranges.size() && p_pool.free_ranges[pos].offset + p_pool.free_ranges[pos].size == p_pool.free_ranges[pos + 1].offset) {
+		p_pool.free_ranges[pos].size += p_pool.free_ranges[pos + 1].size;
+		p_pool.free_ranges.remove_at(pos + 1);
+	}
+	if (pos > 0 && p_pool.free_ranges[pos - 1].offset + p_pool.free_ranges[pos - 1].size == p_pool.free_ranges[pos].offset) {
+		p_pool.free_ranges[pos - 1].size += p_pool.free_ranges[pos].size;
+		p_pool.free_ranges.remove_at(pos);
+	}
+}
+
+bool MeshStorage::_mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_data, bool p_index_16) {
+	if (!meshlets_enabled || p_data.primitive != RSE::PRIMITIVE_TRIANGLES || p_data.vertex_count == 0 || p_data.index_count < 3) {
+		return false;
+	}
+	// Deformed vertices don't match the meshlet bounds.
+	if (p_mesh->blend_shape_count > 0 || (p_data.format & (RSE::ARRAY_FORMAT_BONES | RSE::ARRAY_FORMAT_WEIGHTS)) || (p_data.format & RSE::ARRAY_FLAG_USE_2D_VERTICES)) {
+		return false;
+	}
+	if (p_data.index_count / 3 < meshlet_min_triangles) {
+		return false;
+	}
+
+	// Positions, decompressed.
+	const bool compressed = p_data.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+	const uint32_t position_stride = compressed ? sizeof(uint16_t) * 4 : sizeof(float) * 3;
+	ERR_FAIL_COND_V(uint64_t(p_data.vertex_data.size()) < uint64_t(p_data.vertex_count) * position_stride, false);
+
+	LocalVector<float> positions;
+	positions.resize(p_data.vertex_count * 3);
+	{
+		const uint8_t *r = p_data.vertex_data.ptr();
+		for (uint32_t i = 0; i < p_data.vertex_count; i++) {
+			if (compressed) {
+				const uint16_t *v = reinterpret_cast<const uint16_t *>(r + i * position_stride);
+				for (int c = 0; c < 3; c++) {
+					positions[i * 3 + c] = p_data.aabb.position[c] + (float(v[c]) / 65535.0f) * p_data.aabb.size[c];
+				}
+			} else {
+				memcpy(&positions[i * 3], r + i * position_stride, sizeof(float) * 3);
+			}
+		}
+	}
+
+	// Split every LOD into meshlets, which reorders their indices.
+	const uint32_t lod_total = p_data.lods.size() + 1;
+	LocalVector<LocalVector<uint32_t>> lod_indices;
+	LocalVector<LocalVector<MeshletBuilder::Meshlet>> lod_meshlets;
+	lod_indices.resize(lod_total);
+	lod_meshlets.resize(lod_total);
+
+	uint32_t index_total = 0;
+	uint32_t meshlet_total = 0;
+	for (uint32_t l = 0; l < lod_total; l++) {
+		const Vector<uint8_t> &data = l == 0 ? p_data.index_data : p_data.lods[l - 1].index_data;
+		const uint32_t count = data.size() / (p_index_16 ? 2 : 4);
+		LocalVector<uint32_t> &indices = lod_indices[l];
+		indices.resize(count);
+		if (p_index_16) {
+			const uint16_t *r = reinterpret_cast<const uint16_t *>(data.ptr());
+			for (uint32_t i = 0; i < count; i++) {
+				indices[i] = r[i];
+			}
+		} else if (count) {
+			memcpy(indices.ptr(), data.ptr(), count * sizeof(uint32_t));
+		}
+
+		// Small meshlets: they are culled on their own, the triangles of the visible ones are then copied together.
+		MeshletBuilder::build_func(indices.ptr(), count - count % 3, positions.ptr(), p_data.vertex_count, 64, 124, lod_meshlets[l]);
+
+		// 16-bit pool offsets are kept on 32-bit words.
+		index_total += p_index_16 ? ((count + 1) & ~1u) : count;
+		meshlet_total += lod_meshlets[l].size();
+	}
+
+	const MeshletIndexPool pool_index = p_index_16 ? MESHLET_INDEX_POOL_16 : MESHLET_INDEX_POOL_32;
+	MeshletPool &index_pool = meshlet_index_pools[pool_index];
+
+	uint32_t index_offset = 0;
+	uint32_t meshlet_offset = 0;
+	if (!_meshlet_pool_alloc(index_pool, index_total, index_offset)) {
+		WARN_PRINT_ONCE("Meshlet index pool is full, the triangles of new meshes won't be culled on the GPU.");
+		return false;
+	}
+	if (!_meshlet_pool_alloc(meshlet_data_pool, meshlet_total, meshlet_offset)) {
+		_meshlet_pool_free(index_pool, index_offset, index_total);
+		WARN_PRINT_ONCE("Meshlet pool is full, the triangles of new meshes won't be culled on the GPU.");
+		return false;
+	}
+
+	RD *rd = RD::get_singleton();
+
+	p_surface->meshlet_lods = memnew_arr(Mesh::Surface::MeshletLOD, lod_total);
+	p_surface->meshlet_index_pool = pool_index;
+	p_surface->meshlet_index_range[0] = index_offset;
+	p_surface->meshlet_index_range[1] = index_total;
+	p_surface->meshlet_data_range[0] = meshlet_offset;
+	p_surface->meshlet_data_range[1] = meshlet_total;
+
+	LocalVector<MeshletData> meshlet_data;
+	meshlet_data.resize(meshlet_total);
+
+	uint32_t lod_index_offset = index_offset;
+	uint32_t lod_meshlet_offset = meshlet_offset;
+	for (uint32_t l = 0; l < lod_total; l++) {
+		const LocalVector<uint32_t> &indices = lod_indices[l];
+		const uint32_t count = indices.size();
+
+		Mesh::Surface::MeshletLOD &lod = p_surface->meshlet_lods[l];
+		lod.index_offset = lod_index_offset;
+		lod.meshlet_offset = lod_meshlet_offset;
+		lod.meshlet_count = lod_meshlets[l].size();
+
+		if (count) {
+			Vector<uint8_t> bytes;
+			if (p_index_16) {
+				bytes.resize(((count + 1) & ~1u) * sizeof(uint16_t));
+				uint16_t *w = reinterpret_cast<uint16_t *>(bytes.ptrw());
+				for (uint32_t i = 0; i < count; i++) {
+					w[i] = indices[i];
+				}
+				if (count & 1) {
+					w[count] = 0;
+				}
+			} else {
+				bytes.resize(count * sizeof(uint32_t));
+				memcpy(bytes.ptrw(), indices.ptr(), bytes.size());
+			}
+			rd->buffer_update(index_pool.buffer, lod_index_offset * index_pool.element_size, bytes.size(), bytes.ptr());
+		}
+
+		for (uint32_t m = 0; m < lod_meshlets[l].size(); m++) {
+			const MeshletBuilder::Meshlet &src = lod_meshlets[l][m];
+			MeshletData &dst = meshlet_data[lod_meshlet_offset - meshlet_offset + m];
+			dst.center[0] = src.center[0];
+			dst.center[1] = src.center[1];
+			dst.center[2] = src.center[2];
+			dst.radius = src.radius;
+			dst.cone = uint32_t(uint8_t(src.cone_axis[0])) | (uint32_t(uint8_t(src.cone_axis[1])) << 8) | (uint32_t(uint8_t(src.cone_axis[2])) << 16) | (uint32_t(uint8_t(src.cone_cutoff)) << 24);
+			dst.first_index = lod_index_offset + src.first_index;
+			dst.index_count = src.index_count;
+			dst.pad = 0;
+		}
+
+		lod_index_offset += p_index_16 ? ((count + 1) & ~1u) : count;
+		lod_meshlet_offset += lod_meshlets[l].size();
+	}
+
+	if (meshlet_total) {
+		rd->buffer_update(meshlet_data_pool.buffer, meshlet_offset * sizeof(MeshletData), meshlet_total * sizeof(MeshletData), meshlet_data.ptr());
+	}
+
+	// The surface draws from the pool.
+	p_surface->index_buffer = index_pool.buffer;
+	p_surface->index_buffer_size = p_data.index_data.size();
+	p_surface->index_count = p_data.index_count;
+	p_surface->index_array = rd->index_array_create(index_pool.buffer, p_surface->meshlet_lods[0].index_offset, p_surface->index_count);
+
+	if (p_data.lods.size()) {
+		p_surface->lods = memnew_arr(Mesh::Surface::LOD, p_data.lods.size());
+		p_surface->lod_count = p_data.lods.size();
+		for (int i = 0; i < p_data.lods.size(); i++) {
+			const uint32_t count = lod_indices[i + 1].size();
+			p_surface->lods[i].index_buffer = index_pool.buffer;
+			p_surface->lods[i].index_buffer_size = p_data.lods[i].index_data.size();
+			p_surface->lods[i].index_array = count ? rd->index_array_create(index_pool.buffer, p_surface->meshlet_lods[i + 1].index_offset, count) : RID();
+			p_surface->lods[i].edge_length = p_data.lods[i].edge_length;
+			p_surface->lods[i].index_count = count;
+		}
+	}
+
+	meshlet_surfaces.insert(p_surface);
+	return true;
 }
 
 bool MeshStorage::free(RID p_rid) {
@@ -432,11 +760,15 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 			return RD::get_singleton()->index_buffer_create(p_index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, p_index_data, false, index_storage_flag);
 		};
 
-		s->index_buffer = create_index_buffer(new_surface.index_data, new_surface.index_count);
-		s->index_buffer_size = new_surface.index_data.size();
-		s->index_count = new_surface.index_count;
-		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
-		if (new_surface.lods.size()) {
+		if (_mesh_surface_build_meshlets(mesh, s, new_surface, is_index_16)) {
+			// The indices of all LODs are in a meshlet pool.
+		} else {
+			s->index_buffer = create_index_buffer(new_surface.index_data, new_surface.index_count);
+			s->index_buffer_size = new_surface.index_data.size();
+			s->index_count = new_surface.index_count;
+			s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
+		}
+		if (new_surface.lods.size() && !s->meshlet_lods) {
 			s->lods = memnew_arr(Mesh::Surface::LOD, new_surface.lods.size());
 			s->lod_count = new_surface.lods.size();
 
@@ -547,15 +879,34 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 		memfree(s.versions); // reallocs, so free with memfree.
 	}
 
-	if (s.index_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(s.index_buffer);
-	}
-
-	if (s.lod_count) {
-		for (uint32_t j = 0; j < s.lod_count; j++) {
-			RD::get_singleton()->free_rid(s.lods[j].index_buffer);
+	if (s.meshlet_lods) {
+		// The index buffers are a shared pool, only free the arrays and give back the ranges.
+		if (s.index_array.is_valid()) {
+			RD::get_singleton()->free_rid(s.index_array);
 		}
-		memdelete_arr(s.lods);
+		for (uint32_t j = 0; j < s.lod_count; j++) {
+			if (s.lods[j].index_array.is_valid()) {
+				RD::get_singleton()->free_rid(s.lods[j].index_array);
+			}
+		}
+		if (s.lod_count) {
+			memdelete_arr(s.lods);
+		}
+		_meshlet_pool_free(meshlet_index_pools[s.meshlet_index_pool], s.meshlet_index_range[0], s.meshlet_index_range[1]);
+		_meshlet_pool_free(meshlet_data_pool, s.meshlet_data_range[0], s.meshlet_data_range[1]);
+		memdelete_arr(s.meshlet_lods);
+		meshlet_surfaces.erase(&s);
+	} else {
+		if (s.index_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(s.index_buffer);
+		}
+
+		if (s.lod_count) {
+			for (uint32_t j = 0; j < s.lod_count; j++) {
+				RD::get_singleton()->free_rid(s.lods[j].index_buffer);
+			}
+			memdelete_arr(s.lods);
+		}
 	}
 
 	if (s.blend_shape_buffer.is_valid()) {
@@ -710,14 +1061,16 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	sd.primitive = s.primitive;
 
 	if (sd.index_count) {
-		sd.index_data = RD::get_singleton()->buffer_get_data(s.index_buffer, 0, s.index_buffer_size);
+		const uint32_t index_size = (s.vertex_count <= 65536 && s.vertex_count > 0) ? 2 : 4;
+		sd.index_data = RD::get_singleton()->buffer_get_data(s.index_buffer, (s.meshlet_lods ? s.meshlet_lods[0].index_offset : 0) * index_size, s.index_buffer_size);
 	}
 	sd.aabb = s.aabb;
 	sd.uv_scale = s.uv_scale;
 	for (uint32_t i = 0; i < s.lod_count; i++) {
 		RenderingServerTypes::SurfaceData::LOD lod;
 		lod.edge_length = s.lods[i].edge_length;
-		lod.index_data = RD::get_singleton()->buffer_get_data(s.lods[i].index_buffer, 0, s.lods[i].index_buffer_size);
+		const uint32_t lod_index_size = (s.vertex_count <= 65536 && s.vertex_count > 0) ? 2 : 4;
+		lod.index_data = RD::get_singleton()->buffer_get_data(s.lods[i].index_buffer, (s.meshlet_lods ? s.meshlet_lods[i + 1].index_offset : 0) * lod_index_size, s.lods[i].index_buffer_size);
 		sd.lods.push_back(lod);
 	}
 
