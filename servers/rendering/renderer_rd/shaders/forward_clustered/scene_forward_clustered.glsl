@@ -717,30 +717,12 @@ layout(location = 2) out vec2 deferred_motion_vector_output;
 
 // Virtual shadow maps: whether a texel of a level is lit at a height (1) or shadowed (0). Missing pages are lit.
 float vsm_texel_lit(int p_level, ivec2 p_texel, float p_height) {
-	int slot = vsm_slot(p_level, p_texel >> VSM_PAGE_SHIFT);
-	if (slot < 0) {
-		return 1.0;
-	}
-	uint entry = vsm_page_table.data[slot];
-	if ((entry & VSM_PAGE_VALID) == 0u) {
-		return 1.0;
-	}
-	uint v = imageLoad(vsm_pool, vsm_phys_origin(entry & VSM_PAGE_PHYS_MASK) + (p_texel & ivec2(VSM_PAGE_SIZE - 1))).r;
-	return (v == 0u || vsm_decode_height(v) <= p_height) ? 1.0 : 0.0;
+	return vsm_caster_height(p_level, p_texel) <= p_height ? 1.0 : 0.0;
 }
 
 // Height of the caster nearest to the light at a texel (-1e30: none).
 float vsm_texel_height(int p_level, ivec2 p_texel) {
-	int slot = vsm_slot(p_level, p_texel >> VSM_PAGE_SHIFT);
-	if (slot < 0) {
-		return -1e30;
-	}
-	uint entry = vsm_page_table.data[slot];
-	if ((entry & VSM_PAGE_VALID) == 0u) {
-		return -1e30;
-	}
-	uint v = imageLoad(vsm_pool, vsm_phys_origin(entry & VSM_PAGE_PHYS_MASK) + (p_texel & ivec2(VSM_PAGE_SIZE - 1))).r;
-	return v == 0u ? -1e30 : vsm_decode_height(v);
+	return vsm_caster_height(p_level, p_texel);
 }
 
 // Bilinear comparison with the four texels around a point (in texels).
@@ -2836,11 +2818,13 @@ void fragment_shader(in SceneData scene_data) {
 		// texel under the fragment, in the page there if it's rendered this frame. The view covers whole pages, one
 		// pixel per texel.
 		int vsm_level = int(scene_data.vsm_view & 0xFFu);
+		// The static layer, or the dynamic one (bit 30).
+		int vsm_layer = ((scene_data.vsm_view >> 30) & 1u) != 0u ? VSM_SLOT_COUNT : 0;
 		vec3 vsm_world = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
 		ivec2 vsm_texel = ivec2(floor(vsm_light_xy(vsm_world) / vsm_texel_size(vsm_level)));
 		int vsm_slot_index = vsm_slot(vsm_level, vsm_texel >> VSM_PAGE_SHIFT);
 		if (vsm_slot_index >= 0) {
-			uint vsm_entry = vsm_page_table.data[vsm_slot_index];
+			uint vsm_entry = vsm_page_table.data[vsm_layer + vsm_slot_index];
 			if ((vsm_entry & VSM_PAGE_RENDER) != 0u) {
 				ivec2 vsm_pos = vsm_phys_origin(vsm_entry & VSM_PAGE_PHYS_MASK) + (vsm_texel & ivec2(VSM_PAGE_SIZE - 1));
 				imageAtomicMax(vsm_pool, vsm_pos, vsm_encode_height(vsm_height(vsm_world)));

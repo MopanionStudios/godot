@@ -4014,7 +4014,7 @@ void RenderForwardClustered::_render_vsm_view(RID p_light, int p_view, const Pag
 	const Size2i size = view->pages.size * RendererRD::VirtualShadowMaps::PAGE_SIZE;
 	RID fb = _get_vsm_framebuffer(size);
 	// Like the cascades (flipped Y, pancaked casters); the fragment shader writes each fragment to the page under it.
-	_render_shadow_append(fb, p_instances, view->projection, view->transform, view->projection.get_z_far(), 0, 0, reverse_cull_face, false, false, true, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2i(), true, false, false, false, p_render_info, p_viewport_size, p_main_cam_transform, view->level);
+	_render_shadow_append(fb, p_instances, view->projection, view->transform, view->projection.get_z_far(), 0, 0, reverse_cull_face, false, false, true, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2i(), true, false, false, false, p_render_info, p_viewport_size, p_main_cam_transform, view->level, view->dynamic);
 }
 
 bool RenderForwardClustered::vsm_is_supported() const {
@@ -4032,9 +4032,9 @@ int RenderForwardClustered::vsm_setup(const VSMSetup &p_setup, VSMView *r_views)
 	return views;
 }
 
-void RenderForwardClustered::vsm_add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count) {
+void RenderForwardClustered::vsm_add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count, const AABB *p_layer_changes, uint32_t p_layer_change_count) {
 	if (vsm) {
-		vsm->add_dynamic_bounds(p_light_instance, p_render_buffers, p_bounds, p_count);
+		vsm->add_dynamic_bounds(p_light_instance, p_render_buffers, p_bounds, p_count, p_layer_changes, p_layer_change_count);
 	}
 }
 
@@ -4261,7 +4261,7 @@ void RenderForwardClustered::_render_shadow_begin() {
 	// because _fill_instance_data will do that if it detects p_offset == 0u.
 }
 
-void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, int p_vsm_level) {
+void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, int p_vsm_level, bool p_vsm_dynamic) {
 	SceneState::ShadowPass shadow_pass;
 
 	RenderSceneDataRD scene_data;
@@ -4278,7 +4278,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	scene_data.time_step = time_step;
 	scene_data.main_cam_transform = p_main_cam_transform;
 	scene_data.shadow_pass = true;
-	scene_data.vsm_view = p_vsm_level >= 0 ? ((1u << 31) | uint32_t(p_vsm_level)) : 0u;
+	scene_data.vsm_view = p_vsm_level >= 0 ? ((1u << 31) | (p_vsm_dynamic ? (1u << 30) : 0u) | uint32_t(p_vsm_level)) : 0u;
 
 	RenderDataRD render_data;
 	render_data.scene_data = &scene_data;

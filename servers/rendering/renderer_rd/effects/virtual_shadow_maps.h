@@ -50,15 +50,19 @@ class VSMState : public RenderBufferCustomDataRD {
 
 public:
 	struct Slot {
-		int32_t phys = -1; // Page of the pool, -1: none.
+		int32_t phys = -1; // Page of the pool for the static layer, -1: none.
+		int32_t dyn_phys = -1; // Page of the pool for the dynamic layer, -1: none.
 		Vector2i page; // Absolute page coordinates (in its level).
-		bool valid = false; // Has content.
+		bool valid = false; // The static layer has content.
 		bool dirty = false; // Its content is out of date.
+		bool dyn_valid = false; // The dynamic layer has content.
+		bool dyn_wanted = false; // Has casters of the dynamic layer this frame.
 		uint64_t last_requested = 0; // Frame.
 	};
 
 	struct View {
 		int level = 0;
+		bool dynamic = false;
 		Rect2i pages;
 		Transform3D transform;
 		Projection projection;
@@ -85,6 +89,8 @@ public:
 	LocalVector<Slot> slots;
 	// Bounds of animated shadow casters found by the last cull, invalidated at the next setup.
 	LocalVector<AABB> dynamic_bounds;
+	// Bounds of casters that moved between the layers at the last cull: the static layer is rendered again there.
+	LocalVector<AABB> layer_changes;
 
 	// The last requests read back from the GPU (a bit per slot).
 	LocalVector<uint32_t> requests;
@@ -99,6 +105,7 @@ public:
 	LocalVector<uint32_t> clear_pages;
 	uint32_t stats_resident = 0;
 	uint32_t stats_rendered = 0;
+	uint32_t stats_dynamic = 0;
 	uint32_t stats_requested = 0;
 
 	// GPU.
@@ -169,6 +176,7 @@ private:
 	struct Owner {
 		VSMState *state = nullptr;
 		uint32_t slot = 0;
+		bool dynamic = false;
 	};
 	LocalVector<Owner> owners;
 	LocalVector<uint32_t> free_pages;
@@ -192,14 +200,17 @@ private:
 
 	void _update_settings();
 	void _create_pool(int p_pages);
+	// Frees the pages of a slot (both layers), or only its dynamic layer's.
 	void _free_page(VSMState *p_state, uint32_t p_slot);
-	int _alloc_page(VSMState *p_state, uint32_t p_slot, uint64_t p_frame);
+	void _free_dynamic_page(VSMState *p_state, uint32_t p_slot);
+	int _alloc_page(VSMState *p_state, uint32_t p_slot, uint64_t p_frame, bool p_dynamic = false);
 	void _release_all(VSMState *p_state);
 	Vector2 _light_xy(const VSMState *p_state, const Vector3 &p_world) const;
 	float _page_world_size(const VSMState *p_state, int p_level) const;
 	float _level_radius(const VSMState *p_state, int p_level) const;
 	void _request_frustum(VSMState *p_state, const RendererSceneRender::VSMSetup &p_setup, int p_from_level, int p_to_level, LocalVector<uint32_t> &r_want) const;
-	void _invalidate(VSMState *p_state, const AABB &p_aabb, bool p_animated);
+	void _invalidate(VSMState *p_state, const AABB &p_aabb);
+	void _mark_dynamic(VSMState *p_state, const AABB &p_aabb);
 	void _ensure_gpu(VSMState *p_state);
 	static void _requests_received(const Vector<uint8_t> &p_data, Object *p_state, uint32_t p_generation, uint64_t p_frame);
 
@@ -213,7 +224,7 @@ public:
 
 	// See RendererSceneRender::vsm_setup().
 	int setup(const RendererSceneRender::VSMSetup &p_setup, RendererSceneRender::VSMView *r_views);
-	void add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count);
+	void add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count, const AABB *p_layer_changes, uint32_t p_layer_change_count);
 
 	// The state set up for the render in progress (null if none), and whether a light uses it.
 	Ref<VSMState> get_current() const { return current; }

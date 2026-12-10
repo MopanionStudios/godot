@@ -559,6 +559,7 @@ vsm_page_table;
 // Written by the pages' shadow pass, read by the others (the same layout for both).
 layout(r32ui, set = 1, binding = 43) uniform restrict uimage2D vsm_pool;
 
+#define VSM_SAMPLING
 #include "../virtual_shadow_maps_functions_inc.glsl"
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {

@@ -54,7 +54,7 @@
 		<constant name="SHADOW_VIRTUAL" value="3" enum="ShadowMode">
 			Uses virtual shadow maps: a clipmap of shadow map levels around the camera, each twice the size of the previous one, split into pages that are only rendered where the camera sees them and kept until something in them changes. Shadows are sharp near the camera and stable in the distance, with no cascade seams, and static scenery is not rendered again every frame. See the [code]rendering/lights_and_shadows/virtual_shadow_maps/*[/code] project settings.
 			[b]Note:[/b] Only supported in the Forward+ renderer, for one [DirectionalLight3D] at a time. Elsewhere, this mode falls back to [constant SHADOW_PARALLEL_4_SPLITS] (which also uses the split settings).
-			[b]Note:[/b] Moving objects, skinned meshes, particles and materials that animate their vertices with [code]TIME[/code] update their shadows every frame. Rotating the light more than [member ProjectSettings.rendering/lights_and_shadows/virtual_shadow_maps/light_rotation_threshold] renders all pages again.
+			[b]Note:[/b] Shadow casters that move, skinned meshes, particles and materials that animate their vertices with [code]TIME[/code] are kept in a separate dynamic layer near the camera (see [member ProjectSettings.rendering/lights_and_shadows/virtual_shadow_maps/animated_shadow_distance]), rendered every frame without rendering the static casters around them again. Rotating the light more than [member ProjectSettings.rendering/lights_and_shadows/virtual_shadow_maps/light_rotation_threshold] renders all pages again.
 		</constant>
 		<constant name="SKY_MODE_LIGHT_AND_SKY" value="0" enum="SkyMode">
 			Makes the light visible in both scene lighting and sky rendering.

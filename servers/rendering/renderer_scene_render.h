@@ -308,17 +308,19 @@ public:
 	/* Virtual shadow maps (directional lights in LIGHT_DIRECTIONAL_SHADOW_VIRTUAL mode) */
 
 	enum {
-		VSM_MAX_VIEWS = 16,
+		VSM_MAX_VIEWS = 32, // A static and a dynamic view per level.
 		// RenderShadowData::pass of the views of a virtual shadow map: VSM_PASS_BASE + view.
 		VSM_PASS_BASE = 64,
 	};
 
 	// What part of a virtual shadow map to render this frame: an orthogonal light camera over a rectangle of pages
-	// of one level, and the planes to cull shadow casters with (world space).
+	// of one level, and the planes to cull shadow casters with (world space). A dynamic view only gets the casters
+	// that move or animate near the camera (the dynamic layer, rendered every frame), a static one the others.
 	struct VSMView {
 		Transform3D transform;
 		Projection projection;
 		Plane planes[6];
+		bool dynamic = false;
 	};
 
 	struct VSMSetup {
@@ -339,9 +341,10 @@ public:
 	// render this frame (filled in r_views, at most VSM_MAX_VIEWS), or -1 if virtual shadow maps can't be used for it
 	// (the light then uses cascades).
 	virtual int vsm_setup(const VSMSetup &p_setup, VSMView *r_views) { return -1; }
-	// Bounds of shadow casters that animate (skeletons, particles, animated materials) near the camera, found while
-	// culling: their pages are rendered again in the next frame.
-	virtual void vsm_add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count) {}
+	// Found while culling, for the next frame: the bounds of the casters in the dynamic layer (they move or animate
+	// near the camera; their pages get a dynamic layer), and of those that moved between layers (the static layer is
+	// rendered again where they are).
+	virtual void vsm_add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count, const AABB *p_layer_changes, uint32_t p_layer_change_count) {}
 
 	struct RenderHDDAGIData {
 		int region = 0;

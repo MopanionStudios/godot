@@ -12,6 +12,11 @@
 #define VSM_PAGES 32
 #define VSM_MAX_LEVELS 16
 
+// The page table has two halves: the static layer (casters that don't move, rendered when something changes) and,
+// after VSM_SLOT_COUNT entries, the dynamic layer (casters that move or animate near the camera, rendered every
+// frame). The shadow at a texel comes from the nearest caster of both.
+#define VSM_SLOT_COUNT (VSM_MAX_LEVELS * VSM_PAGES * VSM_PAGES)
+
 #define VSM_PAGE_PHYS_MASK 0xFFFFu
 #define VSM_PAGE_VALID (1u << 16) // Has content: can be sampled.
 #define VSM_PAGE_RENDER (1u << 17) // Rendered this frame.

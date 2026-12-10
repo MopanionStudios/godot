@@ -231,6 +231,7 @@ vsm_page_table;
 
 layout(r32ui, set = 0, binding = 24) uniform restrict readonly uimage2D vsm_pool;
 
+#define VSM_SAMPLING
 #include "../virtual_shadow_maps_functions_inc.glsl"
 
 float get_depth_at_pos(float cell_depth_size, int z) {
@@ -440,10 +441,9 @@ void main() {
 						if (slot < 0 || (vsm_page_table.data[slot] & VSM_PAGE_VALID) == 0u) {
 							continue;
 						}
-						uint entry = vsm_page_table.data[slot];
-						uint v = imageLoad(vsm_pool, vsm_phys_origin(entry & VSM_PAGE_PHYS_MASK) + (texel & ivec2(VSM_PAGE_SIZE - 1))).r;
-						if (v != 0u) {
-							shadow = exp(min(0.0, vsm_height(world) - vsm_decode_height(v)) * INV_FOG_FADE);
+						float caster = vsm_caster_height(level, texel);
+						if (caster > -1e29) {
+							shadow = exp(min(0.0, vsm_height(world) - caster) * INV_FOG_FADE);
 						}
 						break;
 					}

@@ -1758,12 +1758,20 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 	new_aabb = instance_xform->xform(p_instance->aabb);
 	if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && p_instance->visible) {
 		// The shadows of where it was and where it is now changed (if it moved, or just appeared). Instances updated
-		// in place (particles are every frame) are handled as animated instead (see the cull).
-		if (!p_instance->indexer_id.is_valid()) {
-			_vsm_record_invalidation(p_instance, new_aabb);
-		} else if (new_aabb != p_instance->transformed_aabb) {
-			_vsm_record_invalidation(p_instance, p_instance->transformed_aabb);
-			_vsm_record_invalidation(p_instance, new_aabb);
+		// in place (particles are every frame) are handled as animated instead (see the cull). Casters in the
+		// dynamic layer of the virtual shadow map aren't in its static layer: nothing to change there.
+		const bool moved = p_instance->indexer_id.is_valid() && new_aabb != p_instance->transformed_aabb;
+		if (moved) {
+			p_instance->vsm_moved_frame = MAX(RSG::rasterizer->get_frame_number(), (uint64_t)1);
+		}
+		const bool in_dynamic_layer = p_instance->scenario && p_instance->array_index >= 0 && (p_instance->scenario->instance_data[p_instance->array_index].flags & InstanceData::FLAG_VSM_DYNAMIC);
+		if (!in_dynamic_layer) {
+			if (!p_instance->indexer_id.is_valid()) {
+				_vsm_record_invalidation(p_instance, new_aabb);
+			} else if (moved) {
+				_vsm_record_invalidation(p_instance, p_instance->transformed_aabb);
+				_vsm_record_invalidation(p_instance, new_aabb);
+			}
 		}
 	}
 	p_instance->transformed_aabb = new_aabb;
@@ -3387,25 +3395,44 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 				const uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
 				const bool is_inactive_particle = (base_type == RSE::INSTANCE_PARTICLES) && RSG::particles_storage->particles_is_inactive(idata.base_rid);
 				if (!is_inactive_particle) {
-					for (uint32_t k = 0; k < cull_data.cull->vsm.view_count; k++) {
-						if (IN_FRUSTUM(cull_data.cull->vsm.frustums[k]) && VIS_CHECK) {
-							cull_result.vsm_view_geometry_instances[k].push_back(idata.instance_geometry);
-							mesh_visible = true;
+					// The layer it's in: casters that animate or moved lately go in the dynamic layer when near the
+					// camera (a bit farther to leave it than to enter it), the others in the static layer. When it
+					// changes, the static layer is rendered again where it is.
+					bool dynamic = false;
+					const bool was_dynamic = idata.flags & InstanceData::FLAG_VSM_DYNAMIC;
+					const AABB &aabb = idata.instance->transformed_aabb;
+					const real_t radius = cull_data.cull->vsm.dynamic_radius * (was_dynamic ? 1.15 : 1.0);
+					if (radius > 0.0) {
+						const Vector3 closest = cull_data.cull->vsm.dynamic_center.clamp(aabb.position, aabb.position + aabb.size);
+						if (closest.distance_squared_to(cull_data.cull->vsm.dynamic_center) < radius * radius) {
+							dynamic = base_type == RSE::INSTANCE_PARTICLES || (idata.flags & InstanceData::FLAG_USES_MESH_INSTANCE) ||
+									(idata.instance->vsm_moved_frame != 0 && RSG::rasterizer->get_frame_number() - idata.instance->vsm_moved_frame < 30);
+							if (!dynamic) {
+								dynamic = static_cast<InstanceGeometryData *>(idata.instance->base_data)->material_is_animated;
+							}
 						}
 					}
-					// Animated casters near the camera: their shadows change every frame.
-					if (cull_data.cull->vsm.dynamic_radius > 0.0) {
-						const AABB &aabb = idata.instance->transformed_aabb;
-						const Vector3 closest = cull_data.cull->vsm.dynamic_center.clamp(aabb.position, aabb.position + aabb.size);
-						if (closest.distance_squared_to(cull_data.cull->vsm.dynamic_center) < cull_data.cull->vsm.dynamic_radius * cull_data.cull->vsm.dynamic_radius) {
-							bool animated = base_type == RSE::INSTANCE_PARTICLES || (idata.flags & InstanceData::FLAG_USES_MESH_INSTANCE);
-							if (!animated && base_type != RSE::INSTANCE_PARTICLES) {
-								animated = static_cast<InstanceGeometryData *>(idata.instance->base_data)->material_is_animated;
-							}
-							if (animated && VIS_CHECK) {
-								cull_result.vsm_dynamic_bounds.push_back(aabb);
-							}
+					if (dynamic != was_dynamic) {
+						if (dynamic) {
+							idata.flags |= InstanceData::FLAG_VSM_DYNAMIC;
+						} else {
+							idata.flags &= ~InstanceData::FLAG_VSM_DYNAMIC;
 						}
+						cull_result.vsm_layer_changes.push_back(aabb);
+					}
+					// The frame it changes layer it's drawn in both: the layer it enters has no pages for it yet, and the
+					// one it leaves loses it at the next frame.
+					bool in_view = false;
+					for (uint32_t k = 0; k < cull_data.cull->vsm.view_count; k++) {
+						const bool layer_ok = cull_data.cull->vsm.views[k].dynamic ? (dynamic || was_dynamic) : !(dynamic && was_dynamic);
+						if (layer_ok && IN_FRUSTUM(cull_data.cull->vsm.frustums[k]) && VIS_CHECK) {
+							cull_result.vsm_view_geometry_instances[k].push_back(idata.instance_geometry);
+							in_view = true;
+						}
+					}
+					mesh_visible = mesh_visible || in_view;
+					if (dynamic && VIS_CHECK) {
+						cull_result.vsm_dynamic_bounds.push_back(aabb);
 					}
 				}
 			}
@@ -3672,8 +3699,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				}
 				max_shadows_used++;
 			}
-			if (scene_cull_result.vsm_dynamic_bounds.size()) {
-				scene_render->vsm_add_dynamic_bounds(vsm_light, p_render_buffers, scene_cull_result.vsm_dynamic_bounds.ptr(), scene_cull_result.vsm_dynamic_bounds.size());
+			if (scene_cull_result.vsm_dynamic_bounds.size() || scene_cull_result.vsm_layer_changes.size()) {
+				scene_render->vsm_add_dynamic_bounds(vsm_light, p_render_buffers, scene_cull_result.vsm_dynamic_bounds.ptr(), scene_cull_result.vsm_dynamic_bounds.size(), scene_cull_result.vsm_layer_changes.ptr(), scene_cull_result.vsm_layer_changes.size());
 			}
 		}
 

@@ -87,7 +87,7 @@ VirtualShadowMaps::VirtualShadowMaps() {
 	default_params_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(GPUParams), Span<uint8_t>((const uint8_t *)&params, sizeof(GPUParams)));
 	RD::get_singleton()->set_resource_name(default_params_buffer, "VSM default parameters");
 	Vector<uint8_t> zeros;
-	zeros.resize_initialized(SLOT_COUNT * sizeof(uint32_t));
+	zeros.resize_initialized(SLOT_COUNT * 2 * sizeof(uint32_t));
 	default_page_table_buffer = RD::get_singleton()->storage_buffer_create(zeros.size(), zeros);
 	RD::get_singleton()->set_resource_name(default_page_table_buffer, "VSM default page table");
 
@@ -151,6 +151,7 @@ void VirtualShadowMaps::_create_pool(int p_pages) {
 }
 
 void VirtualShadowMaps::_free_page(VSMState *p_state, uint32_t p_slot) {
+	_free_dynamic_page(p_state, p_slot);
 	VSMState::Slot &slot = p_state->slots[p_slot];
 	if (slot.phys >= 0) {
 		owners[slot.phys] = Owner();
@@ -161,7 +162,17 @@ void VirtualShadowMaps::_free_page(VSMState *p_state, uint32_t p_slot) {
 	slot.dirty = false;
 }
 
-int VirtualShadowMaps::_alloc_page(VSMState *p_state, uint32_t p_slot, uint64_t p_frame) {
+void VirtualShadowMaps::_free_dynamic_page(VSMState *p_state, uint32_t p_slot) {
+	VSMState::Slot &slot = p_state->slots[p_slot];
+	if (slot.dyn_phys >= 0) {
+		owners[slot.dyn_phys] = Owner();
+		free_pages.push_back(slot.dyn_phys);
+	}
+	slot.dyn_phys = -1;
+	slot.dyn_valid = false;
+}
+
+int VirtualShadowMaps::_alloc_page(VSMState *p_state, uint32_t p_slot, uint64_t p_frame, bool p_dynamic) {
 	if (free_pages.is_empty()) {
 		// Take the page asked for the longest time ago, from any state, if nobody asked for it lately.
 		if (evictable_frame != p_frame) {
@@ -196,7 +207,11 @@ int VirtualShadowMaps::_alloc_page(VSMState *p_state, uint32_t p_slot, uint64_t 
 				evictable.clear();
 				break;
 			}
-			_free_page(o.state, o.slot);
+			if (o.dynamic) {
+				_free_dynamic_page(o.state, o.slot);
+			} else {
+				_free_page(o.state, o.slot);
+			}
 			break;
 		}
 		if (free_pages.is_empty()) {
@@ -207,12 +222,13 @@ int VirtualShadowMaps::_alloc_page(VSMState *p_state, uint32_t p_slot, uint64_t 
 	free_pages.resize(free_pages.size() - 1);
 	owners[page].state = p_state;
 	owners[page].slot = p_slot;
+	owners[page].dynamic = p_dynamic;
 	return int(page);
 }
 
 void VirtualShadowMaps::_release_all(VSMState *p_state) {
 	for (uint32_t i = 0; i < p_state->slots.size(); i++) {
-		if (p_state->slots[i].phys >= 0) {
+		if (p_state->slots[i].phys >= 0 || p_state->slots[i].dyn_phys >= 0) {
 			_free_page(p_state, i);
 		}
 	}
@@ -272,32 +288,16 @@ void VirtualShadowMaps::_request_frustum(VSMState *p_state, const RendererSceneR
 	}
 }
 
-void VirtualShadowMaps::_invalidate(VSMState *p_state, const AABB &p_aabb, bool p_animated) {
+void VirtualShadowMaps::_invalidate(VSMState *p_state, const AABB &p_aabb) {
 	// A caster's shadow falls inside its own outline as seen from the light.
 	Vector2 lo = _light_xy(p_state, p_aabb.get_endpoint(0));
 	Vector2 hi = lo;
-	float far = 0.0;
 	for (int i = 1; i < 8; i++) {
 		const Vector2 p = _light_xy(p_state, p_aabb.get_endpoint(i));
 		lo = lo.min(p);
 		hi = hi.max(p);
 	}
-	int from_level = 0;
-	int to_level = p_state->level_count - 1;
-	if (p_animated) {
-		// An animated caster changes the levels its distance uses (and where its shadow reaches); the others keep
-		// it as it was (a stale sway in a coarse level, or in a level another distance uses, isn't visible).
-		const Vector3 cam = p_state->camera;
-		const float near = cam.distance_to(cam.clamp(p_aabb.position, p_aabb.position + p_aabb.size));
-		for (int i = 0; i < 8; i++) {
-			far = MAX(far, cam.distance_to(p_aabb.get_endpoint(i)));
-		}
-		far += p_aabb.size.length() * 2.0f;
-		const float l2 = Math::log(2.0f);
-		from_level = MAX(0, int(Math::ceil(Math::log(MAX(near, 1e-4f) / p_state->level0_radius) / l2 + p_state->level_bias)));
-		to_level = MIN(to_level, MAX(0, int(Math::ceil(Math::log(MAX(far, 1e-4f) / p_state->level0_radius) / l2 + p_state->level_bias))));
-	}
-	for (int level = from_level; level <= to_level; level++) {
+	for (int level = 0; level < p_state->level_count; level++) {
 		const float s = _page_world_size(p_state, level);
 		const float texel = s / PAGE_SIZE;
 		const Vector2i origin = p_state->level_origin[level];
@@ -314,13 +314,52 @@ void VirtualShadowMaps::_invalidate(VSMState *p_state, const AABB &p_aabb, bool 
 	}
 }
 
+void VirtualShadowMaps::_mark_dynamic(VSMState *p_state, const AABB &p_aabb) {
+	// The pages a caster of the dynamic layer covers (with some room, as it was culled a frame ago), on the levels
+	// its distance uses and where its shadow reaches. Its shadow on coarser levels and on levels other distances use
+	// isn't visible: none there.
+	const AABB aabb = p_aabb.grow(p_aabb.size.length() * 0.05f);
+	Vector2 lo = _light_xy(p_state, aabb.get_endpoint(0));
+	Vector2 hi = lo;
+	for (int i = 1; i < 8; i++) {
+		const Vector2 p = _light_xy(p_state, aabb.get_endpoint(i));
+		lo = lo.min(p);
+		hi = hi.max(p);
+	}
+	const Vector3 cam = p_state->camera;
+	const float near = cam.distance_to(cam.clamp(aabb.position, aabb.position + aabb.size));
+	float far = 0.0;
+	for (int i = 0; i < 8; i++) {
+		far = MAX(far, cam.distance_to(aabb.get_endpoint(i)));
+	}
+	far += aabb.size.length() * 2.0f;
+	const float l2 = Math::log(2.0f);
+	const int from_level = MAX(0, int(Math::ceil(Math::log(MAX(near, 1e-4f) / p_state->level0_radius) / l2 + p_state->level_bias)));
+	const int to_level = MIN(p_state->level_count - 1, MAX(0, int(Math::ceil(Math::log(MAX(far, 1e-4f) / p_state->level0_radius) / l2 + p_state->level_bias))));
+	for (int level = from_level; level <= to_level; level++) {
+		const float s = _page_world_size(p_state, level);
+		const float texel = s / PAGE_SIZE;
+		const Vector2i origin = p_state->level_origin[level];
+		const Vector2i a = Vector2i(Math::floor((lo.x - texel) / s), Math::floor((lo.y - texel) / s)).max(origin);
+		const Vector2i b = Vector2i(Math::floor((hi.x + texel) / s), Math::floor((hi.y + texel) / s)).min(origin + Vector2i(PAGES - 1, PAGES - 1));
+		for (int y = a.y; y <= b.y; y++) {
+			for (int x = a.x; x <= b.x; x++) {
+				VSMState::Slot &slot = p_state->slots[(level * PAGES + (y & (PAGES - 1))) * PAGES + (x & (PAGES - 1))];
+				if (slot.phys >= 0) {
+					slot.dyn_wanted = true;
+				}
+			}
+		}
+	}
+}
+
 void VirtualShadowMaps::_ensure_gpu(VSMState *p_state) {
 	if (p_state->params_buffer.is_null()) {
 		p_state->params_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(GPUParams));
 		RD::get_singleton()->set_resource_name(p_state->params_buffer, "VSM parameters");
 	}
 	if (p_state->page_table_buffer.is_null()) {
-		p_state->page_table_buffer = RD::get_singleton()->storage_buffer_create(SLOT_COUNT * sizeof(uint32_t));
+		p_state->page_table_buffer = RD::get_singleton()->storage_buffer_create(SLOT_COUNT * 2 * sizeof(uint32_t)); // Static and dynamic layers.
 		RD::get_singleton()->set_resource_name(p_state->page_table_buffer, "VSM page table");
 	}
 	if (p_state->request_buffer.is_null()) {
@@ -517,25 +556,42 @@ int VirtualShadowMaps::setup(const RendererSceneRender::VSMSetup &p_setup, Rende
 		}
 	}
 
-	// What changed since the last frame: objects that moved, appeared or went away, and animated ones.
+	// The static layer is out of date where objects moved, appeared or went away, and where casters moved between
+	// the layers.
 	for (uint32_t i = 0; i < p_setup.invalidation_count; i++) {
-		_invalidate(s, p_setup.invalidations[i], false);
+		_invalidate(s, p_setup.invalidations[i]);
+	}
+	for (const AABB &aabb : s->layer_changes) {
+		_invalidate(s, aabb);
+	}
+	s->layer_changes.clear();
+
+	// The dynamic layer: the pages the casters that move or animate near the camera cover (found by the last cull).
+	const uint32_t level_slots = uint32_t(level_count) * PAGES * PAGES;
+	for (uint32_t i = 0; i < level_slots; i++) {
+		s->slots[i].dyn_wanted = false;
 	}
 	for (const AABB &aabb : s->dynamic_bounds) {
-		_invalidate(s, aabb, true);
+		_mark_dynamic(s, aabb);
 	}
 	s->dynamic_bounds.clear();
 
-	// The pages to render this frame: wanted lately and out of date. Pages without content first, finer levels first.
+	// The pages to render this frame. Static layer: wanted lately and out of date; pages without content first,
+	// finer levels first, within the budget. Dynamic layer: every page with dynamic casters, every frame.
 	LocalVector<uint32_t> render;
+	LocalVector<uint32_t> render_dynamic;
 	uint32_t resident = 0;
-	for (uint32_t i = 0; i < uint32_t(level_count) * PAGES * PAGES; i++) {
-		const VSMState::Slot &slot = s->slots[i];
+	for (uint32_t i = 0; i < level_slots; i++) {
+		VSMState::Slot &slot = s->slots[i];
+		const bool recent = slot.last_requested + 2 >= frame;
+		if (slot.dyn_phys >= 0 && (!slot.dyn_wanted || !recent || slot.phys < 0)) {
+			_free_dynamic_page(s, i);
+		}
 		if (slot.phys < 0) {
 			continue;
 		}
 		resident++;
-		if ((slot.dirty || !slot.valid) && slot.last_requested + 2 >= frame) {
+		if ((slot.dirty || !slot.valid) && recent) {
 			render.push_back(i);
 		}
 	}
@@ -556,39 +612,64 @@ int VirtualShadowMaps::setup(const RendererSceneRender::VSMSetup &p_setup, Rende
 		sorter.sort(render.ptr(), render.size());
 		render.resize(page_budget);
 	}
-
-	// One view per level, over the pages rendered in it.
-	s->views.clear();
-	s->clear_pages.clear();
-	Rect2i level_rect[MAX_LEVELS];
-	bool level_used[MAX_LEVELS] = {};
-	for (uint32_t index : render) {
-		VSMState::Slot &slot = s->slots[index];
-		const int level = index / (PAGES * PAGES);
-		const Rect2i r(slot.page, Vector2i(1, 1));
-		level_rect[level] = level_used[level] ? level_rect[level].merge(r) : r;
-		level_used[level] = true;
-		s->clear_pages.push_back(slot.phys);
+	for (uint32_t i = 0; i < level_slots; i++) {
+		VSMState::Slot &slot = s->slots[i];
+		if (!slot.dyn_wanted || slot.phys < 0 || slot.last_requested + 2 < frame) {
+			continue;
+		}
+		if (slot.dyn_phys < 0) {
+			slot.dyn_phys = _alloc_page(s, i, frame, true);
+			if (slot.dyn_phys < 0) {
+				WARN_PRINT_ONCE("Virtual shadow maps: the page pool is full, some shadows of moving and animated objects are missing. Increase rendering/lights_and_shadows/virtual_shadow_maps/page_pool_size.");
+				continue;
+			}
+		}
+		render_dynamic.push_back(i);
 	}
 
-	// The page table: rendered pages are valid once this frame's shadows are drawn.
-	s->page_table.resize(SLOT_COUNT);
-	memset(s->page_table.ptr(), 0, SLOT_COUNT * sizeof(uint32_t));
+	// One view per level and layer, over the pages rendered in it.
+	s->views.clear();
+	s->clear_pages.clear();
+	Rect2i level_rect[2][MAX_LEVELS];
+	bool level_used[2][MAX_LEVELS] = {};
+	for (int layer = 0; layer < 2; layer++) {
+		for (uint32_t index : (layer ? render_dynamic : render)) {
+			VSMState::Slot &slot = s->slots[index];
+			const int level = index / (PAGES * PAGES);
+			const Rect2i r(slot.page, Vector2i(1, 1));
+			level_rect[layer][level] = level_used[layer][level] ? level_rect[layer][level].merge(r) : r;
+			level_used[layer][level] = true;
+			s->clear_pages.push_back(layer ? slot.dyn_phys : slot.phys);
+		}
+	}
+
+	// The page table (static layer, then dynamic layer): rendered pages are valid once this frame's shadows are drawn.
+	s->page_table.resize(SLOT_COUNT * 2);
+	memset(s->page_table.ptr(), 0, SLOT_COUNT * 2 * sizeof(uint32_t));
 	for (uint32_t index : render) {
 		s->page_table[index] = PAGE_RENDER;
 		VSMState::Slot &slot = s->slots[index];
 		slot.valid = true;
 		slot.dirty = false;
 	}
-	for (uint32_t i = 0; i < uint32_t(level_count) * PAGES * PAGES; i++) {
+	for (uint32_t index : render_dynamic) {
+		s->page_table[SLOT_COUNT + index] = PAGE_RENDER;
+		s->slots[index].dyn_valid = true;
+	}
+	for (uint32_t i = 0; i < level_slots; i++) {
 		const VSMState::Slot &slot = s->slots[i];
 		if (slot.phys >= 0 && slot.valid) {
 			s->page_table[i] |= uint32_t(slot.phys) | PAGE_VALID;
 		} else {
 			s->page_table[i] = 0;
 		}
+		if (slot.dyn_phys >= 0 && slot.dyn_valid) {
+			s->page_table[SLOT_COUNT + i] |= uint32_t(slot.dyn_phys) | PAGE_VALID;
+		} else {
+			s->page_table[SLOT_COUNT + i] = 0;
+		}
 	}
-	RD::get_singleton()->buffer_update(s->page_table_buffer, 0, SLOT_COUNT * sizeof(uint32_t), s->page_table.ptr());
+	RD::get_singleton()->buffer_update(s->page_table_buffer, 0, SLOT_COUNT * 2 * sizeof(uint32_t), s->page_table.ptr());
 
 	GPUParams params = {};
 	const Vector3 axes[3] = { s->light_x, s->light_y, s->light_up };
@@ -621,57 +702,62 @@ int VirtualShadowMaps::setup(const RendererSceneRender::VSMSetup &p_setup, Rende
 	const float cam_height = (cam_pos - s->anchor).dot(s->light_up);
 	const Basis light_basis(s->light_x, s->light_y, s->light_up);
 	int view_count = 0;
-	for (int level = 0; level < level_count && view_count < RendererSceneRender::VSM_MAX_VIEWS; level++) {
-		if (!level_used[level]) {
-			continue;
+	for (int layer = 0; layer < 2; layer++) {
+		for (int level = 0; level < level_count && view_count < RendererSceneRender::VSM_MAX_VIEWS; level++) {
+			if (!level_used[layer][level]) {
+				continue;
+			}
+			const Rect2i &r = level_rect[layer][level];
+			const float ps = _page_world_size(s, level);
+			const float half_texel = ps / PAGE_SIZE * 0.5f;
+			const float extent = ps * PAGES;
+			const float up_range = extent;
+			const float down_range = extent;
+			const Vector2 lo = Vector2(r.position) * ps;
+			const Vector2 hi = Vector2(r.position + r.size) * ps;
+			const Vector2 center = (lo + hi) * 0.5f;
+			const Vector2 half = (hi - lo) * 0.5f;
+
+			RendererSceneRender::VSMView &v = r_views[view_count];
+			v.transform = Transform3D(light_basis, s->anchor + s->light_x * center.x + s->light_y * center.y + s->light_up * (cam_height + up_range));
+			v.projection.set_orthogonal(-half.x, half.x, -half.y, half.y, 0.0, up_range + down_range);
+			v.dynamic = layer == 1;
+
+			const float ax = s->anchor.dot(s->light_x);
+			const float ay = s->anchor.dot(s->light_y);
+			const float az = s->anchor.dot(s->light_up);
+			v.planes[0] = Plane(s->light_x, ax + hi.x + half_texel);
+			v.planes[1] = Plane(-s->light_x, -(ax + lo.x - half_texel));
+			v.planes[2] = Plane(s->light_y, ay + hi.y + half_texel);
+			v.planes[3] = Plane(-s->light_y, -(ay + lo.y - half_texel));
+			v.planes[4] = Plane(s->light_up, az + cam_height + 1e6); // Every caster toward the light (they are pancaked).
+			v.planes[5] = Plane(-s->light_up, -(az + cam_height - down_range));
+
+			VSMState::View view;
+			view.level = level;
+			view.dynamic = layer == 1;
+			view.pages = r;
+			view.transform = v.transform;
+			view.projection = v.projection;
+			s->views.push_back(view);
+			view_count++;
 		}
-		const Rect2i &r = level_rect[level];
-		const float ps = _page_world_size(s, level);
-		const float half_texel = ps / PAGE_SIZE * 0.5f;
-		const float extent = ps * PAGES;
-		const float up_range = extent;
-		const float down_range = extent;
-		const Vector2 lo = Vector2(r.position) * ps;
-		const Vector2 hi = Vector2(r.position + r.size) * ps;
-		const Vector2 center = (lo + hi) * 0.5f;
-		const Vector2 half = (hi - lo) * 0.5f;
-
-		RendererSceneRender::VSMView &v = r_views[view_count];
-		v.transform = Transform3D(light_basis, s->anchor + s->light_x * center.x + s->light_y * center.y + s->light_up * (cam_height + up_range));
-		v.projection.set_orthogonal(-half.x, half.x, -half.y, half.y, 0.0, up_range + down_range);
-
-		const float ax = s->anchor.dot(s->light_x);
-		const float ay = s->anchor.dot(s->light_y);
-		const float az = s->anchor.dot(s->light_up);
-		v.planes[0] = Plane(s->light_x, ax + hi.x + half_texel);
-		v.planes[1] = Plane(-s->light_x, -(ax + lo.x - half_texel));
-		v.planes[2] = Plane(s->light_y, ay + hi.y + half_texel);
-		v.planes[3] = Plane(-s->light_y, -(ay + lo.y - half_texel));
-		v.planes[4] = Plane(s->light_up, az + cam_height + 1e6); // Every caster toward the light (they are pancaked).
-		v.planes[5] = Plane(-s->light_up, -(az + cam_height - down_range));
-
-		VSMState::View view;
-		view.level = level;
-		view.pages = r;
-		view.transform = v.transform;
-		view.projection = v.projection;
-		s->views.push_back(view);
-		view_count++;
 	}
 
 	s->stats_resident = resident;
 	s->stats_rendered = render.size();
+	s->stats_dynamic = render_dynamic.size();
 	s->stats_requested = requested;
 	if (GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/virtual_shadow_maps/print_statistics") && (frame % 30 == 0 || render.size() > 0)) {
-		print_line(vformat("VSM frame %d: %d levels, %d pages wanted, %d resident (pool %d/%d free), %d rendered in %d views%s.",
-				frame, level_count, requested, resident, free_pages.size(), owners.size(), render.size(), view_count, rebuild ? " (light space rebuilt)" : ""));
+		print_line(vformat("VSM frame %d: %d levels, %d pages wanted, %d resident (pool %d/%d free), %d rendered + %d dynamic in %d views%s.",
+				frame, level_count, requested, resident, free_pages.size(), owners.size(), render.size(), render_dynamic.size(), view_count, rebuild ? " (light space rebuilt)" : ""));
 	}
 	s->last_setup_frame = frame;
 	current = state;
 	return view_count;
 }
 
-void VirtualShadowMaps::add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count) {
+void VirtualShadowMaps::add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count, const AABB *p_layer_changes, uint32_t p_layer_change_count) {
 	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
 	if (rb.is_null() || !rb->has_custom_data(RB_SCOPE_VSM)) {
 		return;
@@ -682,6 +768,9 @@ void VirtualShadowMaps::add_dynamic_bounds(RID p_light_instance, const Ref<Rende
 	}
 	for (uint32_t i = 0; i < p_count; i++) {
 		state->dynamic_bounds.push_back(p_bounds[i]);
+	}
+	for (uint32_t i = 0; i < p_layer_change_count; i++) {
+		state->layer_changes.push_back(p_layer_changes[i]);
 	}
 }
 

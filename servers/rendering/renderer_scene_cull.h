@@ -287,6 +287,7 @@ public:
 			FLAG_GEOM_PROJECTOR_SOFTSHADOW_DIRTY = (1 << 23),
 			FLAG_IGNORE_ALL_CULLING = (1 << 24),
 			FLAG_HDDAGI_RIGID = (1 << 25),
+			FLAG_VSM_DYNAMIC = (1 << 26), // In the dynamic layer of the virtual shadow map (moves or animates near the camera).
 		};
 
 		uint32_t flags = 0;
@@ -428,6 +429,8 @@ public:
 
 		Transform3D transform;
 		bool teleported = false;
+		// Frame in which it last moved (virtual shadow maps keep recently moved casters in their dynamic layer), 0: never.
+		uint64_t vsm_moved_frame = 0;
 
 		float lod_bias;
 
@@ -919,6 +922,7 @@ public:
 		// Virtual shadow maps: the shadow casters of each view, and the bounds of animated casters near the camera.
 		PagedArray<RenderGeometryInstance *> vsm_view_geometry_instances[RendererSceneRender::VSM_MAX_VIEWS];
 		LocalVector<AABB> vsm_dynamic_bounds;
+		LocalVector<AABB> vsm_layer_changes;
 
 		void clear() {
 			geometry_instances.clear();
@@ -948,6 +952,7 @@ public:
 				vsm_view_geometry_instances[i].clear();
 			}
 			vsm_dynamic_bounds.clear();
+			vsm_layer_changes.clear();
 		}
 
 		void reset() {
@@ -978,6 +983,7 @@ public:
 				vsm_view_geometry_instances[i].reset();
 			}
 			vsm_dynamic_bounds.reset();
+			vsm_layer_changes.reset();
 		}
 
 		void append_from(InstanceCullResult &p_cull_result) {
@@ -1010,6 +1016,9 @@ public:
 			}
 			for (const AABB &aabb : p_cull_result.vsm_dynamic_bounds) {
 				vsm_dynamic_bounds.push_back(aabb);
+			}
+			for (const AABB &aabb : p_cull_result.vsm_layer_changes) {
+				vsm_layer_changes.push_back(aabb);
 			}
 		}
 
