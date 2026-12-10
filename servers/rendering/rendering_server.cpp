@@ -2599,6 +2599,7 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL);
 	BIND_ENUM_CONSTANT(RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS);
 	BIND_ENUM_CONSTANT(RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS);
+	BIND_ENUM_CONSTANT(RSE::LIGHT_DIRECTIONAL_SHADOW_VIRTUAL);
 
 	BIND_ENUM_CONSTANT(RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY);
 	BIND_ENUM_CONSTANT(RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_ONLY);
@@ -3696,6 +3697,14 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile", 0);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/16_bits", true);
+
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadow_maps/first_level_size", PROPERTY_HINT_RANGE, "1,1024,0.1,or_greater,suffix:m"), 16.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadow_maps/level_bias", PROPERTY_HINT_RANGE, "-4,4,0.01"), 0.0);
+	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/virtual_shadow_maps/page_pool_size", PROPERTY_HINT_RANGE, "64,16384,1"), 2048);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/virtual_shadow_maps/max_pages_per_frame", PROPERTY_HINT_RANGE, "16,16384,1"), 1024);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadow_maps/light_rotation_threshold", PROPERTY_HINT_RANGE, "0,10,0.01,suffix:\u00B0"), 0.5);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadow_maps/animated_shadow_distance", PROPERTY_HINT_RANGE, "0,4096,0.1,or_greater,suffix:m"), 40.0);
+	GLOBAL_DEF("rendering/lights_and_shadows/virtual_shadow_maps/print_statistics", false);
 
 	GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/lights_and_shadows/multi_bounce_occlusion/enabled"), false);
 

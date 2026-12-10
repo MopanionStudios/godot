@@ -1809,6 +1809,7 @@ int LightStorage::get_directional_light_shadow_size(RID p_light_instance) {
 			r.size.height /= 2;
 			break;
 		case RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS:
+		case RSE::LIGHT_DIRECTIONAL_SHADOW_VIRTUAL: // Cascades when virtual shadow maps aren't used.
 			r.size /= 2;
 			break;
 	}

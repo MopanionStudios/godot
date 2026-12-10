@@ -211,7 +211,7 @@ private:
 		float fade_from;
 		float fade_to;
 		uint32_t sscs_index;
-		uint32_t pad;
+		uint32_t vsm; // 1: the shadows come from the virtual shadow map (shadow_bias.x, shadow_normal_bias.x in texels).
 		uint32_t bake_mode;
 		float volumetric_fog_energy;
 		float shadow_bias[4];

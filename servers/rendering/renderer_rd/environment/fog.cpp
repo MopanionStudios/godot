@@ -30,6 +30,8 @@
 
 #include "fog.h"
 
+#include "servers/rendering/renderer_rd/effects/virtual_shadow_maps.h"
+
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -795,6 +797,13 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->compute_list_end();
 	}
 
+	// The virtual shadow map of this render (its buffers are in the uniform sets).
+	RendererRD::VirtualShadowMaps *vsm = RendererRD::VirtualShadowMaps::get_singleton();
+	const RID vsm_params = vsm ? vsm->get_params_buffer() : RID();
+	if (vsm_params != fog->vsm_params_buffer) {
+		fog->vsm_params_buffer = vsm_params;
+		fog->sync_gi_dependent_sets_validity(true);
+	}
 	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity();
 	if (!fog->copy_uniform_set.is_null() && !RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 		fog->copy_uniform_set = RID();
@@ -1004,6 +1013,19 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 			uniforms.push_back(u);
 			copy_uniforms.push_back(u);
+		}
+
+		// Virtual shadow maps.
+		if (vsm) {
+			const RD::Uniform vsm_uniforms[3] = {
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 22, vsm->get_params_buffer()),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, vsm->get_page_table_buffer()),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 24, vsm->get_pool()),
+			};
+			for (const RD::Uniform &u : vsm_uniforms) {
+				uniforms.push_back(u);
+				copy_uniforms.push_back(u);
+			}
 		}
 
 		if (fog->copy_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {

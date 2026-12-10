@@ -3307,6 +3307,28 @@
 		<member name="rendering/lights_and_shadows/use_physical_light_units" type="bool" setter="" getter="" default="false">
 			Enables the use of physically based units for light sources. Physically based units tend to be much larger than the arbitrary units used by Godot, but they can be used to match lighting within Godot to real-world lighting. Due to the large dynamic range of lighting conditions present in nature, Godot bakes exposure into the various lighting quantities before rendering. Most light sources bake exposure automatically at run time based on the active [CameraAttributes] resource, but [LightmapGI] and [VoxelGI] require a [CameraAttributes] resource to be set at bake time to reduce the dynamic range. At run time, Godot will automatically reconcile the baked exposure with the active exposure to ensure lighting remains consistent.
 		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/animated_shadow_distance" type="float" setter="" getter="" default="40.0">
+			Distance from the camera within which the shadows of animated objects (skinned meshes, particles, and materials that move their vertices with [code]TIME[/code], such as foliage swaying in the wind) are rendered again every frame in virtual shadow maps (see [constant DirectionalLight3D.SHADOW_VIRTUAL]). Beyond it, their shadows keep the pose they had when last rendered. Objects that move are always updated.
+			This is the main cost of virtual shadow maps in scenes full of animated foliage: every page with an animated object within this distance is rendered again each frame. Set it to [code]0.0[/code] to keep all of them static.
+		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/first_level_size" type="float" setter="" getter="" default="16.0">
+			World size of the finest level of virtual shadow maps (32×32 pages of 128×128 texels, around the camera). Each next level is twice as large. Smaller values give sharper shadows near the camera; each level is used up to a distance of about 0.45 times its size.
+		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/level_bias" type="float" setter="" getter="" default="0.0">
+			Shifts which level of a virtual shadow map each distance uses. Positive values use coarser levels (blurrier, fewer pages to render); negative values use finer ones.
+		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/light_rotation_threshold" type="float" setter="" getter="" default="0.5">
+			Angle (in degrees) the light must turn before a virtual shadow map is rendered again from the new direction. Until then, its shadows keep the previous direction. Rendering again renders every page, so a slowly moving sun (time of day) should use a threshold that makes this rare.
+		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/max_pages_per_frame" type="int" setter="" getter="" default="1024">
+			Most pages of a virtual shadow map rendered in one frame. The rest wait for the next frames (pages that have no content yet come first, and finer levels before coarser ones); until then, a coarser level is used where a page is missing.
+		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/page_pool_size" type="int" setter="" getter="" default="2048">
+			Number of physical pages (128×128 texels of 32 bits, 64 KiB each) shared by the virtual shadow maps of all viewports. When they run out, the pages asked for the longest time ago are reused, and where none is free a coarser level is used.
+		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/print_statistics" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], prints how many pages of virtual shadow maps are wanted, kept and rendered, every 30 frames and whenever pages are rendered. For tuning.
+		</member>
 		<member name="rendering/limits/cluster_builder/max_clustered_elements" type="float" setter="" getter="" default="512">
 			The maximum number of clustered elements ([OmniLight3D] + [SpotLight3D] + [Decal] + [ReflectionProbe]) that can be rendered at once in the camera view. If there are more clustered elements present in the camera view, some of them will not be rendered (leading to pop-in during camera movement). Enabling distance fade on lights and decals ([member Light3D.distance_fade_enabled], [member Decal.distance_fade_enabled]) can help avoid reaching this limit.
 			Decreasing this value may improve GPU performance on certain setups, even if the maximum number of clustered elements is never reached in the project.

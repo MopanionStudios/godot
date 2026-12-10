@@ -305,6 +305,44 @@ public:
 		PagedArray<RenderGeometryInstance *> instances;
 	};
 
+	/* Virtual shadow maps (directional lights in LIGHT_DIRECTIONAL_SHADOW_VIRTUAL mode) */
+
+	enum {
+		VSM_MAX_VIEWS = 16,
+		// RenderShadowData::pass of the views of a virtual shadow map: VSM_PASS_BASE + view.
+		VSM_PASS_BASE = 64,
+	};
+
+	// What part of a virtual shadow map to render this frame: an orthogonal light camera over a rectangle of pages
+	// of one level, and the planes to cull shadow casters with (world space).
+	struct VSMView {
+		Transform3D transform;
+		Projection projection;
+		Plane planes[6];
+	};
+
+	struct VSMSetup {
+		RID light_instance;
+		Ref<RenderSceneBuffers> render_buffers;
+		Transform3D light_transform;
+		Transform3D cam_transform;
+		Projection cam_projection;
+		bool cam_orthogonal = false;
+		float max_distance = 100.0;
+		// World space bounds whose shadows changed since the last setup (objects that moved, appeared or went away).
+		const AABB *invalidations = nullptr;
+		uint32_t invalidation_count = 0;
+	};
+
+	virtual bool vsm_is_supported() const { return false; }
+	// Called by the scene culler for a directional light in virtual mode, before culling. Returns how many views to
+	// render this frame (filled in r_views, at most VSM_MAX_VIEWS), or -1 if virtual shadow maps can't be used for it
+	// (the light then uses cascades).
+	virtual int vsm_setup(const VSMSetup &p_setup, VSMView *r_views) { return -1; }
+	// Bounds of shadow casters that animate (skeletons, particles, animated materials) near the camera, found while
+	// culling: their pages are rendered again in the next frame.
+	virtual void vsm_add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count) {}
+
 	struct RenderHDDAGIData {
 		int region = 0;
 		PagedArray<RenderGeometryInstance *> instances;

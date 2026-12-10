@@ -408,6 +408,8 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 
 			return ShaderVersion::SHADER_VERSION_DEFERRED_RESOLVE_COLOR + shader_flags;
 		} break;
+		case PIPELINE_VERSION_DEPTH_PASS_VSM:
+			return ShaderVersion::SHADER_VERSION_DEPTH_PASS_VSM;
 		default: {
 			DEV_ASSERT(false && "Unknown pipeline version.");
 			return 0;
@@ -524,6 +526,10 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 		primitive_rd = RD::RENDER_PRIMITIVE_TRIANGLES;
 		raster_state.cull_mode = RD::POLYGON_CULL_DISABLED;
 		raster_state.wireframe = false;
+		depth_stencil_state = RD::PipelineDepthStencilState();
+	}
+	if (p_pipeline_key.version == PIPELINE_VERSION_DEPTH_PASS_VSM) {
+		// Virtual shadow map pages are written by the fragment shader (no attachments).
 		depth_stencil_state = RD::PipelineDepthStencilState();
 	}
 
@@ -836,6 +842,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		}
 		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_DEFERRED, "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MOTION_VECTORS\n#define MODE_DEFERRED_RESOLVE\n", false)); // SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_MOTION_VECTORS
 		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_DEFERRED, "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MOTION_VECTORS\n#define MODE_DEFERRED_RESOLVE\n", false)); // SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI_AND_MOTION_VECTORS
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_VSM, "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_VSM\n", false)); // SHADER_VERSION_DEPTH_PASS_VSM
 		DEV_ASSERT(shader_versions.size() == ShaderVersion::SHADER_VERSION_MAX);
 
 		Vector<uint64_t> dynamic_buffers;
@@ -1210,6 +1217,14 @@ void SceneShaderForwardClustered::enable_advanced_shader_group(bool p_needs_mult
 		shader.enable_group(SHADER_GROUP_ADVANCED_MULTIVIEW);
 	}
 	shader.enable_group(SHADER_GROUP_ADVANCED);
+}
+
+void SceneShaderForwardClustered::enable_vsm_shader_group() {
+	shader.enable_group(SHADER_GROUP_VSM);
+}
+
+bool SceneShaderForwardClustered::is_vsm_shader_group_enabled() const {
+	return shader.is_group_enabled(SHADER_GROUP_VSM);
 }
 
 void SceneShaderForwardClustered::enable_deferred_shader_group() {

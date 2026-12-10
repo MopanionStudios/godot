@@ -75,6 +75,8 @@ public:
 	bool material_uv2_mode = false;
 	float emissive_exposure_normalization = 0.0;
 	bool shadow_pass = false;
+	// Rendering the pages of a virtual shadow map: (1 << 31) | level. 0 otherwise.
+	uint32_t vsm_view = 0;
 
 	Size2 shadow_atlas_pixel_size;
 	Size2 directional_shadow_pixel_size;
@@ -162,7 +164,7 @@ private:
 		float ambient_light_color_energy[4];
 
 		float reflection_color[3];
-		uint32_t pad;
+		uint32_t vsm_view;
 
 		float ambient_color_sky_mix;
 		float fog_density;

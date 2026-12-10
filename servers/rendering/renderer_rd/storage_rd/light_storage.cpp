@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/effects/virtual_shadow_maps.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -798,6 +799,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.shadow_opacity = (p_using_shadows && light->shadow)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
+				light_data.vsm = 0;
 				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
 						? directional_contact_shadows_count++
 						: 0xffffffff;
@@ -880,6 +882,23 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
 					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
 					light_data.fade_to = -light_data.shadow_split_offsets[limit];
+
+					// Virtual shadow map: no cascades; the biases are in texels of the level read, and the shadows fade
+					// out toward the max distance.
+					RendererRD::VirtualShadowMaps *vsm = RendererRD::VirtualShadowMaps::get_singleton();
+					if (vsm && vsm->is_light_virtual(light_instance->self)) {
+						const float max_distance = vsm->get_current()->max_distance;
+						light_data.vsm = 1;
+						light_data.blend_splits = 0;
+						for (int j = 0; j < 4; j++) {
+							light_data.shadow_split_offsets[j] = max_distance;
+							light_data.shadow_bias[j] = light->param[RSE::LIGHT_PARAM_SHADOW_BIAS];
+							light_data.shadow_normal_bias[j] = light->param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS];
+							light_data.shadow_transmittance_bias[j] = light->param[RSE::LIGHT_PARAM_TRANSMITTANCE_BIAS];
+						}
+						light_data.fade_from = -max_distance * MIN(fade_start, 0.999);
+						light_data.fade_to = -max_distance;
+					}
 				}
 
 				r_directional_light_count++;
@@ -2862,6 +2881,7 @@ int LightStorage::get_directional_light_shadow_size(RID p_light_instance) {
 			r.size.height /= 2;
 			break;
 		case RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS:
+		case RSE::LIGHT_DIRECTIONAL_SHADOW_VIRTUAL: // Cascades when virtual shadow maps aren't used.
 			r.size /= 2;
 			break;
 	}
