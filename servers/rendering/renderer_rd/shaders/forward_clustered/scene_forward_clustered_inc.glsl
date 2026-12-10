@@ -540,6 +540,27 @@ layout(set = 1, binding = 38) uniform texture2DArray sscs_buffer;
 
 #endif
 
+/* Virtual shadow maps (see virtual_shadow_maps_inc.glsl) */
+
+#include "../virtual_shadow_maps_inc.glsl"
+
+layout(set = 1, binding = 41, std140) uniform VSMParamsBlock {
+	VSMParams params;
+}
+vsm_params_block;
+
+#define VSM_PARAMS vsm_params_block.params
+
+layout(set = 1, binding = 42, std430) restrict readonly buffer VSMPageTable {
+	uint data[];
+}
+vsm_page_table;
+
+// Written by the pages' shadow pass, read by the others (the same layout for both).
+layout(r32ui, set = 1, binding = 43) uniform restrict uimage2D vsm_pool;
+
+#include "../virtual_shadow_maps_functions_inc.glsl"
+
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
 	float roughness = p_normal_roughness.w;
 	if (roughness > 0.5) {

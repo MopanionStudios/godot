@@ -319,6 +319,8 @@ public:
 
 		RID fog_uniform_set;
 		RID copy_uniform_set;
+		// The virtual shadow map parameters the uniform sets were made with.
+		RID vsm_params_buffer;
 
 		struct {
 			RID process_uniform_set_density;

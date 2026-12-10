@@ -715,6 +715,140 @@ layout(location = 2) out vec2 deferred_motion_vector_output;
 #include "../scene_forward_gi_inc.glsl"
 #include "../scene_forward_lights_inc.glsl"
 
+// Virtual shadow maps: whether a texel of a level is lit at a height (1) or shadowed (0). Missing pages are lit.
+float vsm_texel_lit(int p_level, ivec2 p_texel, float p_height) {
+	int slot = vsm_slot(p_level, p_texel >> VSM_PAGE_SHIFT);
+	if (slot < 0) {
+		return 1.0;
+	}
+	uint entry = vsm_page_table.data[slot];
+	if ((entry & VSM_PAGE_VALID) == 0u) {
+		return 1.0;
+	}
+	uint v = imageLoad(vsm_pool, vsm_phys_origin(entry & VSM_PAGE_PHYS_MASK) + (p_texel & ivec2(VSM_PAGE_SIZE - 1))).r;
+	return (v == 0u || vsm_decode_height(v) <= p_height) ? 1.0 : 0.0;
+}
+
+// Height of the caster nearest to the light at a texel (-1e30: none).
+float vsm_texel_height(int p_level, ivec2 p_texel) {
+	int slot = vsm_slot(p_level, p_texel >> VSM_PAGE_SHIFT);
+	if (slot < 0) {
+		return -1e30;
+	}
+	uint entry = vsm_page_table.data[slot];
+	if ((entry & VSM_PAGE_VALID) == 0u) {
+		return -1e30;
+	}
+	uint v = imageLoad(vsm_pool, vsm_phys_origin(entry & VSM_PAGE_PHYS_MASK) + (p_texel & ivec2(VSM_PAGE_SIZE - 1))).r;
+	return v == 0u ? -1e30 : vsm_decode_height(v);
+}
+
+// Bilinear comparison with the four texels around a point (in texels).
+float vsm_lit_bilinear(int p_level, vec2 p_pos, float p_height) {
+	vec2 t = p_pos - 0.5;
+	ivec2 i = ivec2(floor(t));
+	vec2 f = t - vec2(i);
+	float a = vsm_texel_lit(p_level, i, p_height);
+	float b = vsm_texel_lit(p_level, i + ivec2(1, 0), p_height);
+	float c = vsm_texel_lit(p_level, i + ivec2(0, 1), p_height);
+	float d = vsm_texel_lit(p_level, i + ivec2(1, 1), p_height);
+	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Whether a level has the page with a light space position (in world units) and its content.
+bool vsm_has_page(int p_level, vec2 p_xy) {
+	int slot = vsm_slot(p_level, ivec2(floor(p_xy / vsm_texel_size(p_level))) >> VSM_PAGE_SHIFT);
+	return slot >= 0 && (vsm_page_table.data[slot] & VSM_PAGE_VALID) != 0u;
+}
+
+// A coarser level (up to 2 more) where a filter of p_radius texels of p_level is at most p_target texels wide, if it
+// has the page: wide filters read fewer, larger texels there (less noise, fewer reads). Its pages are kept around for
+// this (see virtual_shadow_maps.glsl).
+int vsm_filter_level(int p_level, float p_radius, float p_target, vec2 p_xy) {
+	int extra = clamp(int(ceil(log2(max(p_radius / p_target, 1.0)))), 0, 2);
+	for (; extra > 0; extra--) {
+		int level = p_level + extra;
+		if (level < int(VSM_PARAMS.camera.w) && vsm_has_page(level, p_xy)) {
+			return level;
+		}
+	}
+	return p_level;
+}
+
+// The shadow of a directional light from its virtual shadow map at a world position (1: lit), from the finest level
+// that has the page there. Filtered over a disk of p_radius texels; with a light size (p_tan_angle > 0), the disk
+// grows with the distance to the casters found around (soft shadows that harden at contact). Biases in texels. The
+// filter's samples are compared at the height of the receiver's plane there (p_normal: its world normal), so wide
+// filters don't shadow sloped receivers.
+float vsm_shadow(vec3 p_world, vec3 p_normal, vec3 p_normal_bias_dir, float p_bias, float p_normal_bias, float p_radius, float p_tan_angle, float p_taa_frame_count) {
+	// Height change of the receiver's plane per unit of light space x and y.
+	vec3 nl = vec3(dot(p_normal, VSM_PARAMS.light_x.xyz), dot(p_normal, VSM_PARAMS.light_y.xyz), dot(p_normal, VSM_PARAMS.light_up.xyz));
+	vec2 slope = -nl.xy / max(nl.z, 0.2);
+
+	int count = int(VSM_PARAMS.camera.w);
+	for (int level = vsm_level_for_distance(distance(p_world, VSM_PARAMS.camera.xyz)); level < count; level++) {
+		float texel = vsm_texel_size(level);
+		vec3 pos = p_world + p_normal_bias_dir * (p_normal_bias * texel);
+		vec2 xy = vsm_light_xy(pos);
+		if (!vsm_has_page(level, xy)) {
+			continue; // Not there yet: a coarser level.
+		}
+		float receiver = vsm_height(pos);
+
+		uint samples = sc_directional_soft_shadow_samples();
+		if (samples == 0u) {
+			return vsm_lit_bilinear(level, xy / texel, receiver + p_bias * 10.0 * texel);
+		}
+		mat2 disk_rotation;
+		{
+			float r = quick_hash(gl_FragCoord.xy + vec2(p_taa_frame_count * 5.588238)) * 2.0 * M_PI;
+			float sr = sin(r);
+			float cr = cos(r);
+			disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
+		}
+
+		// Filter radius in world units.
+		float radius = p_radius * texel;
+		if (p_tan_angle > 0.0) {
+			// Blockers within reach (16 world units away from the receiver toward the light).
+			float search = p_tan_angle * 16.0;
+			int search_level = vsm_filter_level(level, search / texel, 6.0, xy);
+			float search_texel = vsm_texel_size(search_level);
+			float search_height = receiver + p_bias * 10.0 * search_texel;
+			float blockers = 0.0;
+			float blocker_distance = 0.0;
+			SPEC_CONSTANT_LOOP_ANNOTATION
+			for (uint i = 0; i < samples; i++) {
+				vec2 o = disk_rotation * scene_data_block.data.directional_soft_shadow_kernel[i].xy * search;
+				float h = vsm_texel_height(search_level, ivec2(floor((xy + o) / search_texel)));
+				float plane = search_height + dot(slope, o);
+				if (h > plane) {
+					blockers += 1.0;
+					blocker_distance += h - plane;
+				}
+			}
+			// None found (thin casters can be missed): the regular filter.
+			if (blockers >= 1.0) {
+				radius = max(radius, p_tan_angle * (blocker_distance / blockers));
+			}
+		}
+
+		int filter_level = vsm_filter_level(level, radius / texel, 3.0, xy);
+		float filter_texel = vsm_texel_size(filter_level);
+		float height = receiver + p_bias * 10.0 * filter_texel;
+		vec2 center = xy / filter_texel;
+		float radius_texels = radius / filter_texel;
+		float avg = 0.0;
+		SPEC_CONSTANT_LOOP_ANNOTATION
+		for (uint i = 0; i < samples; i++) {
+			vec2 o = radius_texels * (disk_rotation * scene_data_block.data.directional_soft_shadow_kernel[i].xy);
+			avg += vsm_lit_bilinear(filter_level, center + o, height + dot(slope, o) * filter_texel);
+		}
+		return avg / float(samples);
+	}
+	return 1.0;
+}
+
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #ifndef MODE_RENDER_DEPTH
@@ -2119,8 +2253,12 @@ void fragment_shader(in SceneData scene_data) {
 	normal_bias -= light_dir * dot(light_dir, normal_bias); \
 	m_var.xyz += normal_bias;
 
-					//version with soft shadows, more expensive
-					if (sc_use_directional_soft_shadows() && directional_lights.data[i].softshadow_angle > 0) {
+					if (directional_lights.data[i].vsm != 0u) {
+						// Virtual shadow map.
+						vec3 vsm_normal_bias = base_normal_bias - light_dir * dot(light_dir, base_normal_bias);
+						shadow = vsm_shadow((inv_view_matrix * vec4(vertex, 1.0)).xyz, normalize(mat3(inv_view_matrix) * geo_normal), mat3(inv_view_matrix) * vsm_normal_bias, directional_lights.data[i].shadow_bias.x, directional_lights.data[i].shadow_normal_bias.x, directional_lights.data[i].soft_shadow_scale, sc_use_directional_soft_shadows() ? directional_lights.data[i].softshadow_angle : 0.0, scene_data.taa_frame_count);
+					} else if (sc_use_directional_soft_shadows() && directional_lights.data[i].softshadow_angle > 0) {
+						//version with soft shadows, more expensive
 						uint blend_count = 0;
 						const uint blend_max = directional_lights.data[i].blend_splits ? 2 : 1;
 
@@ -2363,7 +2501,17 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef LIGHT_TRANSMITTANCE_USED
 			float transmittance_z = transmittance_depth;
 #ifndef SHADOWS_DISABLED
-			if (directional_lights.data[i].shadow_opacity > 0.001) {
+			if (directional_lights.data[i].shadow_opacity > 0.001 && directional_lights.data[i].vsm != 0u) {
+				// Virtual shadow map: the distance from the caster nearest to the light, at the nearest texel.
+				vec3 trans_world = (inv_view_matrix * vec4(vertex - geo_normal * directional_lights.data[i].shadow_transmittance_bias.x, 1.0)).xyz;
+				int trans_level = vsm_level_for_distance(distance(trans_world, VSM_PARAMS.camera.xyz));
+				if (trans_level < int(VSM_PARAMS.camera.w)) {
+					float caster = vsm_texel_height(trans_level, ivec2(floor(vsm_light_xy(trans_world) / vsm_texel_size(trans_level))));
+					if (caster > -1e29) {
+						transmittance_z = max(caster - vsm_height(trans_world), 0.0);
+					}
+				}
+			} else if (directional_lights.data[i].shadow_opacity > 0.001) {
 				float depth_z = -vertex.z;
 
 				if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
@@ -2681,6 +2829,25 @@ void fragment_shader(in SceneData scene_data) {
 #endif // USE_SHADOW_TO_OPACITY
 
 #ifdef MODE_RENDER_DEPTH
+
+#ifdef MODE_RENDER_VSM
+	{
+		// A page of a virtual shadow map: keep the height (toward the light) of the caster nearest to the light, at the
+		// texel under the fragment, in the page there if it's rendered this frame. The view covers whole pages, one
+		// pixel per texel.
+		int vsm_level = int(scene_data.vsm_view & 0xFFu);
+		vec3 vsm_world = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+		ivec2 vsm_texel = ivec2(floor(vsm_light_xy(vsm_world) / vsm_texel_size(vsm_level)));
+		int vsm_slot_index = vsm_slot(vsm_level, vsm_texel >> VSM_PAGE_SHIFT);
+		if (vsm_slot_index >= 0) {
+			uint vsm_entry = vsm_page_table.data[vsm_slot_index];
+			if ((vsm_entry & VSM_PAGE_RENDER) != 0u) {
+				ivec2 vsm_pos = vsm_phys_origin(vsm_entry & VSM_PAGE_PHYS_MASK) + (vsm_texel & ivec2(VSM_PAGE_SIZE - 1));
+				imageAtomicMax(vsm_pool, vsm_pos, vsm_encode_height(vsm_height(vsm_world)));
+			}
+		}
+	}
+#endif // MODE_RENDER_VSM
 
 #ifdef MODE_RENDER_SDF
 

@@ -5282,6 +5282,9 @@
 		<constant name="LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS" value="2" enum="LightDirectionalShadowMode">
 			Use 4 splits for shadow projection when using directional light.
 		</constant>
+		<constant name="LIGHT_DIRECTIONAL_SHADOW_VIRTUAL" value="3" enum="LightDirectionalShadowMode">
+			Use virtual shadow maps (Forward+ only, one directional light). Falls back to [constant LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS] elsewhere. See [constant DirectionalLight3D.SHADOW_VIRTUAL].
+		</constant>
 		<constant name="LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY" value="0" enum="LightDirectionalSkyMode">
 			Use DirectionalLight3D in both sky rendering and scene lighting.
 		</constant>

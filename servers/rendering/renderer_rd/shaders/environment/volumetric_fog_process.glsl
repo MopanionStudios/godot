@@ -214,6 +214,25 @@ layout(set = 0, binding = 20) uniform texture2D sky_texture;
 
 layout(set = 0, binding = 21) uniform texture2D area_light_atlas;
 
+// Virtual shadow maps (see virtual_shadow_maps_inc.glsl).
+#include "../virtual_shadow_maps_inc.glsl"
+
+layout(set = 0, binding = 22, std140) uniform VSMParamsBlock {
+	VSMParams params;
+}
+vsm_params_block;
+
+#define VSM_PARAMS vsm_params_block.params
+
+layout(set = 0, binding = 23, std430) restrict readonly buffer VSMPageTable {
+	uint data[];
+}
+vsm_page_table;
+
+layout(r32ui, set = 0, binding = 24) uniform restrict readonly uimage2D vsm_pool;
+
+#include "../virtual_shadow_maps_functions_inc.glsl"
+
 float get_depth_at_pos(float cell_depth_size, int z) {
 	float d = float(z) * cell_depth_size + cell_depth_size * 0.5; //center of voxels
 	d = pow(d, params.detail_spread);
@@ -410,7 +429,27 @@ void main() {
 			if (directional_lights.data[i].volumetric_fog_energy > 0.001) {
 				vec3 shadow_attenuation = vec3(1.0);
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+				if (directional_lights.data[i].shadow_opacity > 0.001 && directional_lights.data[i].vsm != 0u) {
+					// Virtual shadow map: the finest level that has the page here, nearest texel, fading over the
+					// distance to the caster like the cascades.
+					vec3 world = VSM_PARAMS.camera.xyz + mat3(params.cam_rotation) * view_pos;
+					float shadow = 1.0;
+					for (int level = vsm_level_for_distance(length(view_pos)); level < int(VSM_PARAMS.camera.w); level++) {
+						ivec2 texel = ivec2(floor(vsm_light_xy(world) / vsm_texel_size(level)));
+						int slot = vsm_slot(level, texel >> VSM_PAGE_SHIFT);
+						if (slot < 0 || (vsm_page_table.data[slot] & VSM_PAGE_VALID) == 0u) {
+							continue;
+						}
+						uint entry = vsm_page_table.data[slot];
+						uint v = imageLoad(vsm_pool, vsm_phys_origin(entry & VSM_PAGE_PHYS_MASK) + (texel & ivec2(VSM_PAGE_SIZE - 1))).r;
+						if (v != 0u) {
+							shadow = exp(min(0.0, vsm_height(world) - vsm_decode_height(v)) * INV_FOG_FADE);
+						}
+						break;
+					}
+					shadow = mix(shadow, 1.0, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, view_pos.z));
+					shadow_attenuation = mix(vec3(1.0 - directional_lights.data[i].shadow_opacity), vec3(1.0), shadow);
+				} else if (directional_lights.data[i].shadow_opacity > 0.001) {
 					float depth_z = -view_pos.z;
 
 					vec4 pssm_coord;

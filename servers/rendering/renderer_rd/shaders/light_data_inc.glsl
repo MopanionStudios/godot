@@ -73,7 +73,7 @@ struct DirectionalLightData {
 	float fade_from;
 	float fade_to;
 	uint sscs_index;
-	uint pad;
+	uint vsm; // 1: the shadows come from the virtual shadow map (shadow_bias.x, shadow_normal_bias.x in texels).
 	uint bake_mode;
 	float volumetric_fog_energy;
 	vec4 shadow_bias;

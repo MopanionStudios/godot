@@ -361,6 +361,11 @@ public:
 		LocalVector<RID> dynamic_lights;
 		RendererSceneRender::HDDAGIRigidInstances hddagi_rigid_instances;
 
+		// Bounds whose shadows changed this frame (shadow casters that moved, appeared or went away), for virtual
+		// shadow maps. Filled while updating instances, read by every render of the frame.
+		LocalVector<AABB> vsm_invalidations;
+		uint64_t vsm_invalidation_frame = UINT64_MAX;
+
 		PagedArray<InstanceBounds> instance_aabbs;
 		PagedArray<InstanceData> instance_data;
 		VisibilityArray instance_visibility;
@@ -911,6 +916,10 @@ public:
 		PagedArray<RenderGeometryInstance *> hddagi_region_geometry_instances[HDDAGI_MAX_CASCADES * HDDAGI_MAX_REGIONS_PER_CASCADE];
 		PagedArray<RID> hddagi_cascade_lights[HDDAGI_MAX_CASCADES];
 
+		// Virtual shadow maps: the shadow casters of each view, and the bounds of animated casters near the camera.
+		PagedArray<RenderGeometryInstance *> vsm_view_geometry_instances[RendererSceneRender::VSM_MAX_VIEWS];
+		LocalVector<AABB> vsm_dynamic_bounds;
+
 		void clear() {
 			geometry_instances.clear();
 			lights.clear();
@@ -934,6 +943,11 @@ public:
 			for (int i = 0; i < HDDAGI_MAX_CASCADES; i++) {
 				hddagi_cascade_lights[i].clear();
 			}
+
+			for (int i = 0; i < RendererSceneRender::VSM_MAX_VIEWS; i++) {
+				vsm_view_geometry_instances[i].clear();
+			}
+			vsm_dynamic_bounds.clear();
 		}
 
 		void reset() {
@@ -959,6 +973,11 @@ public:
 			for (int i = 0; i < HDDAGI_MAX_CASCADES; i++) {
 				hddagi_cascade_lights[i].reset();
 			}
+
+			for (int i = 0; i < RendererSceneRender::VSM_MAX_VIEWS; i++) {
+				vsm_view_geometry_instances[i].reset();
+			}
+			vsm_dynamic_bounds.reset();
 		}
 
 		void append_from(InstanceCullResult &p_cull_result) {
@@ -985,6 +1004,13 @@ public:
 			for (int i = 0; i < HDDAGI_MAX_CASCADES; i++) {
 				hddagi_cascade_lights[i].merge_unordered(p_cull_result.hddagi_cascade_lights[i]);
 			}
+
+			for (int i = 0; i < RendererSceneRender::VSM_MAX_VIEWS; i++) {
+				vsm_view_geometry_instances[i].merge_unordered(p_cull_result.vsm_view_geometry_instances[i]);
+			}
+			for (const AABB &aabb : p_cull_result.vsm_dynamic_bounds) {
+				vsm_dynamic_bounds.push_back(aabb);
+			}
 		}
 
 		void init(PagedArrayPool<RID> *p_rid_pool, PagedArrayPool<RenderGeometryInstance *> *p_geometry_instance_pool, PagedArrayPool<Instance *> *p_instance_pool) {
@@ -1009,6 +1035,10 @@ public:
 
 			for (int i = 0; i < HDDAGI_MAX_CASCADES; i++) {
 				hddagi_cascade_lights[i].set_page_pool(p_rid_pool);
+			}
+
+			for (int i = 0; i < RendererSceneRender::VSM_MAX_VIEWS; i++) {
+				vsm_view_geometry_instances[i].set_page_pool(p_geometry_instance_pool);
 			}
 		}
 	};
@@ -1089,7 +1119,8 @@ public:
 	_FORCE_INLINE_ void _update_instance_lightmap_captures(Instance *p_instance) const;
 	void _unpair_instance(Instance *p_instance);
 
-	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect);
+	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, const Ref<RenderSceneBuffers> &p_render_buffers = Ref<RenderSceneBuffers>(), Scenario *p_scenario = nullptr);
+	void _vsm_record_invalidation(Instance *p_instance, const AABB &p_aabb) const;
 
 	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
 
@@ -1119,6 +1150,18 @@ public:
 		} shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
 
 		uint32_t shadow_count;
+
+		// The directional light that uses a virtual shadow map in this render (-1: none), its views, and the region
+		// in which animated shadow casters are found (sphere around the camera).
+		struct VSM {
+			int shadow_index = -1;
+			uint32_t view_count = 0;
+			RendererSceneRender::VSMView views[RendererSceneRender::VSM_MAX_VIEWS];
+			Frustum frustums[RendererSceneRender::VSM_MAX_VIEWS];
+			Vector3 dynamic_center;
+			real_t dynamic_radius = 0.0;
+			uint32_t caster_mask = 0;
+		} vsm;
 
 		struct HDDAGI {
 			AABB region_aabb[HDDAGI_MAX_CASCADES * HDDAGI_MAX_REGIONS_PER_CASCADE];

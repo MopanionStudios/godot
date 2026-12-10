@@ -1756,6 +1756,16 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 
 	AABB new_aabb;
 	new_aabb = instance_xform->xform(p_instance->aabb);
+	if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && p_instance->visible) {
+		// The shadows of where it was and where it is now changed (if it moved, or just appeared). Instances updated
+		// in place (particles are every frame) are handled as animated instead (see the cull).
+		if (!p_instance->indexer_id.is_valid()) {
+			_vsm_record_invalidation(p_instance, new_aabb);
+		} else if (new_aabb != p_instance->transformed_aabb) {
+			_vsm_record_invalidation(p_instance, p_instance->transformed_aabb);
+			_vsm_record_invalidation(p_instance, new_aabb);
+		}
+	}
 	p_instance->transformed_aabb = new_aabb;
 
 	if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
@@ -1977,12 +1987,29 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 	p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
 }
 
+void RendererSceneCull::_vsm_record_invalidation(Instance *p_instance, const AABB &p_aabb) const {
+	if (p_instance->scenario == nullptr || p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF || !p_aabb.has_volume()) {
+		return;
+	}
+	Scenario *scenario = p_instance->scenario;
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (scenario->vsm_invalidation_frame != frame) {
+		scenario->vsm_invalidation_frame = frame;
+		scenario->vsm_invalidations.clear();
+	}
+	scenario->vsm_invalidations.push_back(p_aabb);
+}
+
 void RendererSceneCull::_unpair_instance(Instance *p_instance) {
 	if (p_instance->hddagi_rigid && p_instance->scenario) {
 		p_instance->scenario->hddagi_rigid_instances.erase(p_instance->self);
 	}
 	if (!p_instance->indexer_id.is_valid()) {
 		return; //nothing to do
+	}
+	if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
+		// Its shadow goes away.
+		_vsm_record_invalidation(p_instance, p_instance->transformed_aabb);
 	}
 
 	while (p_instance->pairs.first()) {
@@ -2210,11 +2237,54 @@ void RendererSceneCull::_update_instance_lightmap_captures(Instance *p_instance)
 	geom->geometry_instance->set_lightmap_capture(p_instance->lightmap_sh.ptr());
 }
 
-void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect) {
+void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, const Ref<RenderSceneBuffers> &p_render_buffers, Scenario *p_scenario) {
 	// For later tight culling, the light culler needs to know the details of the directional light.
 	light_culler->prepare_directional_light_begin(p_instance, p_shadow_index);
 
 	InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
+
+	// Virtual shadow map: the renderer says which parts of it to render (one light per render).
+	if (RSG::light_storage->light_directional_get_shadow_mode(p_instance->base) == RSE::LIGHT_DIRECTIONAL_SHADOW_VIRTUAL && cull.vsm.shadow_index < 0 && scene_render->vsm_is_supported()) {
+		RendererSceneRender::VSMSetup setup;
+		setup.light_instance = light->instance;
+		setup.render_buffers = p_render_buffers;
+		setup.light_transform = p_instance->transform.orthonormalized();
+		setup.cam_transform = p_cam_transform;
+		setup.cam_projection = p_cam_projection;
+		setup.cam_orthogonal = p_cam_orthogonal;
+		real_t max_distance = p_cam_projection.get_z_far();
+		real_t shadow_max = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE);
+		if (shadow_max > 0 && !p_cam_orthogonal) {
+			max_distance = MIN(shadow_max, max_distance);
+		}
+		setup.max_distance = max_distance;
+		if (p_scenario && p_scenario->vsm_invalidation_frame == RSG::rasterizer->get_frame_number()) {
+			setup.invalidations = p_scenario->vsm_invalidations.ptr();
+			setup.invalidation_count = p_scenario->vsm_invalidations.size();
+		}
+		const int view_count = scene_render->vsm_setup(setup, cull.vsm.views);
+		if (view_count >= 0) {
+			cull.shadow_count = p_shadow_index + 1;
+			cull.shadows[p_shadow_index].cascade_count = 0;
+			cull.shadows[p_shadow_index].light_instance = light->instance;
+			cull.shadows[p_shadow_index].caster_mask = RSG::light_storage->light_get_shadow_caster_mask(p_instance->base);
+			cull.vsm.shadow_index = p_shadow_index;
+			cull.vsm.caster_mask = cull.shadows[p_shadow_index].caster_mask;
+			cull.vsm.view_count = MIN(view_count, (int)RendererSceneRender::VSM_MAX_VIEWS);
+			for (uint32_t i = 0; i < cull.vsm.view_count; i++) {
+				Vector<Plane> planes;
+				planes.resize(6);
+				for (int j = 0; j < 6; j++) {
+					planes.write[j] = cull.vsm.views[i].planes[j];
+				}
+				cull.vsm.frustums[i] = Frustum(planes);
+			}
+			// Animated shadow casters near the camera are rendered again each frame.
+			cull.vsm.dynamic_center = p_cam_transform.origin;
+			cull.vsm.dynamic_radius = MIN(max_distance, (real_t)GLOBAL_GET_CACHED(real_t, "rendering/lights_and_shadows/virtual_shadow_maps/animated_shadow_distance"));
+			return;
+		}
+	}
 
 	real_t max_distance = p_cam_projection.get_z_far();
 	real_t shadow_max = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE);
@@ -2237,6 +2307,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			splits = 2;
 			break;
 		case RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS:
+		case RSE::LIGHT_DIRECTIONAL_SHADOW_VIRTUAL: // Cascades when virtual shadow maps aren't used.
 			splits = 4;
 			break;
 	}
@@ -3312,6 +3383,33 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 				}
 			}
 
+			if (cull_data.cull->vsm.shadow_index >= 0 && (idata.flags & InstanceData::FLAG_CAST_SHADOWS) && ((1 << (idata.flags & InstanceData::FLAG_BASE_TYPE_MASK)) & RSE::INSTANCE_GEOMETRY_MASK) && (LAYER_CHECK & cull_data.cull->vsm.caster_mask)) {
+				const uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+				const bool is_inactive_particle = (base_type == RSE::INSTANCE_PARTICLES) && RSG::particles_storage->particles_is_inactive(idata.base_rid);
+				if (!is_inactive_particle) {
+					for (uint32_t k = 0; k < cull_data.cull->vsm.view_count; k++) {
+						if (IN_FRUSTUM(cull_data.cull->vsm.frustums[k]) && VIS_CHECK) {
+							cull_result.vsm_view_geometry_instances[k].push_back(idata.instance_geometry);
+							mesh_visible = true;
+						}
+					}
+					// Animated casters near the camera: their shadows change every frame.
+					if (cull_data.cull->vsm.dynamic_radius > 0.0) {
+						const AABB &aabb = idata.instance->transformed_aabb;
+						const Vector3 closest = cull_data.cull->vsm.dynamic_center.clamp(aabb.position, aabb.position + aabb.size);
+						if (closest.distance_squared_to(cull_data.cull->vsm.dynamic_center) < cull_data.cull->vsm.dynamic_radius * cull_data.cull->vsm.dynamic_radius) {
+							bool animated = base_type == RSE::INSTANCE_PARTICLES || (idata.flags & InstanceData::FLAG_USES_MESH_INSTANCE);
+							if (!animated && base_type != RSE::INSTANCE_PARTICLES) {
+								animated = static_cast<InstanceGeometryData *>(idata.instance->base_data)->material_is_animated;
+							}
+							if (animated && VIS_CHECK) {
+								cull_result.vsm_dynamic_bounds.push_back(aabb);
+							}
+						}
+					}
+				}
+			}
+
 			for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
 				for (uint32_t k = 0; k < cull_data.cull->shadows[j].cascade_count; k++) {
 					if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
@@ -3434,6 +3532,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	// directional lights
 	{
 		cull.shadow_count = 0;
+		cull.vsm.shadow_index = -1;
+		cull.vsm.view_count = 0;
 
 		Vector<Instance *> lights_with_shadow;
 
@@ -3462,7 +3562,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		RSG::light_storage->set_directional_shadow_count(lights_with_shadow.size());
 
 		for (int i = 0; i < lights_with_shadow.size(); i++) {
-			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect);
+			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, render_reflection_probe ? Ref<RenderSceneBuffers>() : p_render_buffers, scenario);
 		}
 	}
 
@@ -3558,6 +3658,24 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	if (p_using_shadows) { //setup shadow maps
 
 		// Directional Shadows
+
+		// Virtual shadow map: its views, and the animated casters for the next frame.
+		if (cull.vsm.shadow_index >= 0) {
+			const RID vsm_light = cull.shadows[cull.vsm.shadow_index].light_instance;
+			// At least one pass, even with nothing to render, so the light is known to have shadows this frame.
+			const uint32_t passes = MAX(cull.vsm.view_count, 1u);
+			for (uint32_t j = 0; j < passes && max_shadows_used < MAX_UPDATE_SHADOWS; j++) {
+				render_shadow_data[max_shadows_used].light = vsm_light;
+				render_shadow_data[max_shadows_used].pass = RendererSceneRender::VSM_PASS_BASE + j;
+				if (j < cull.vsm.view_count) {
+					render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.vsm_view_geometry_instances[j]);
+				}
+				max_shadows_used++;
+			}
+			if (scene_cull_result.vsm_dynamic_bounds.size()) {
+				scene_render->vsm_add_dynamic_bounds(vsm_light, p_render_buffers, scene_cull_result.vsm_dynamic_bounds.ptr(), scene_cull_result.vsm_dynamic_bounds.size());
+			}
+		}
 
 		for (uint32_t i = 0; i < cull.shadow_count; i++) {
 			for (uint32_t j = 0; j < cull.shadows[i].cascade_count; j++) {
