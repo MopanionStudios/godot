@@ -2405,11 +2405,16 @@ void RenderForwardClustered::_meshlet_free() {
 	}
 }
 
-bool RenderForwardClustered::_is_surface_meshlet_eligible(const GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_lod, bool p_depth_pass_shared, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, uint32_t &r_flags) const {
+bool RenderForwardClustered::_is_surface_meshlet_eligible(const GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_lod, bool p_depth_pass_shared, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, uint32_t &r_flags, float &r_margin) const {
 	const GeometryInstanceForwardClustered *inst = p_surface->owner;
 
-	// Deformed, instanced with a multimesh or particles: the meshlet bounds don't apply.
-	if (p_surface->primitive != RSE::PRIMITIVE_TRIANGLES || inst->mesh_instance.is_valid() || (inst->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES)) || inst->instance_count == 0) {
+	// Deformed or particles: the meshlet bounds don't apply. Multimeshes are culled per instance, if their instances are 3D
+	// and their count is known.
+	if (p_surface->primitive != RSE::PRIMITIVE_TRIANGLES || inst->mesh_instance.is_valid() || (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) || inst->instance_count == 0) {
+		return false;
+	}
+	const bool multimesh = inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH;
+	if (multimesh && (inst->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT | INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D))) {
 		return false;
 	}
 	if (p_surface->surface == nullptr || p_surface->shader == nullptr || p_surface->material == nullptr) {
@@ -2422,15 +2427,26 @@ bool RenderForwardClustered::_is_surface_meshlet_eligible(const GeometryInstance
 
 	const SceneShaderForwardClustered::ShaderData *shaders[2] = { p_surface->shader, p_depth_pass_shared ? p_surface->shader_shadow : nullptr };
 	bool backface_culled = true;
+	bool moves_vertices = false;
 	for (const SceneShaderForwardClustered::ShaderData *shader : shaders) {
 		if (shader == nullptr) {
 			continue;
 		}
-		// Shaders that move vertices could move them out of the meshlet bounds.
-		if (shader->uses_vertex || shader->uses_position || shader->writes_modelview_or_projection || shader->uses_particle_trails || shader->uses_point_size) {
+		if (shader->uses_position || shader->writes_modelview_or_projection || shader->uses_particle_trails || shader->uses_point_size) {
 			return false;
 		}
+		moves_vertices = moves_vertices || shader->uses_vertex;
 		backface_culled = backface_culled && shader->cull_mode == RSE::CULL_MODE_BACK;
+	}
+
+	// Shaders that move vertices (such as wind) can move them out of the meshlet bounds: like for the culling of the
+	// whole instance, the instance's extra cull margin must cover how far they go.
+	r_margin = 0.0;
+	if (moves_vertices) {
+		if (inst->extra_cull_margin <= 0.0) {
+			return false;
+		}
+		r_margin = inst->extra_cull_margin;
 	}
 
 	RendererRD::MeshStorage::MeshletIndexPool pool;
@@ -2439,8 +2455,12 @@ bool RenderForwardClustered::_is_surface_meshlet_eligible(const GeometryInstance
 	}
 
 	r_flags = pool == RendererRD::MeshStorage::MESHLET_INDEX_POOL_16 ? MESHLET_JOB_FLAG_INDEX_16 : 0;
-	// The normal cones are only valid for back faces, with a rotation and a uniform scale.
-	if (backface_culled && !inst->mirror && !meshlets.reverse_cull && !(inst->flags_cache & INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE)) {
+	if (multimesh) {
+		r_flags |= MESHLET_JOB_FLAG_MULTIMESH;
+	}
+	// The normal cones are only valid for back faces, with a rotation and a uniform scale (multimesh instances are
+	// checked on the GPU), and vertices that stay in place.
+	if (backface_culled && !moves_vertices && !inst->mirror && !meshlets.reverse_cull && !(inst->flags_cache & INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE)) {
 		r_flags |= MESHLET_JOB_FLAG_CONE_CULL;
 	}
 	return true;
@@ -2451,15 +2471,11 @@ void RenderForwardClustered::_setup_meshlet_groups(RenderListType p_render_list,
 	rl.meshlet_group.clear();
 	rl.meshlet_groups.clear();
 
-	const bool deferred = p_render_list == RENDER_LIST_DEFERRED;
-	const uint32_t slot = deferred ? 1 : 0;
-	meshlets.list_job_range[slot][0] = meshlets.jobs.size();
-	meshlets.list_job_range[slot][1] = 0;
-
 	if (!meshlets.collecting) {
 		return;
 	}
 
+	const bool deferred = p_render_list == RENDER_LIST_DEFERRED;
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	rl.meshlet_group.resize(p_element_count);
 	for (uint32_t i = 0; i < p_element_count; i++) {
@@ -2469,14 +2485,19 @@ void RenderForwardClustered::_setup_meshlet_groups(RenderListType p_render_list,
 	for (uint32_t i = 0; i < p_element_count; i += MAX(rl.element_info[i].repeat, 1u)) {
 		const GeometryInstanceSurfaceDataCache *surf = rl.elements[i];
 		const RenderElementInfo &info = rl.element_info[i];
-		const uint32_t instances = MAX(info.repeat, 1u);
 
 		uint32_t meshlet_offset = 0;
 		uint32_t meshlet_count = 0;
 		uint32_t flags = 0;
-		if (!_is_surface_meshlet_eligible(surf, info.lod_index, !deferred, meshlet_offset, meshlet_count, flags)) {
+		float margin = 0.0;
+		if (!_is_surface_meshlet_eligible(surf, info.lod_index, !deferred, meshlet_offset, meshlet_count, flags, margin)) {
 			continue;
 		}
+
+		// An element and its repeats, or the instances of a multimesh.
+		const bool multimesh = flags & MESHLET_JOB_FLAG_MULTIMESH;
+		const uint32_t elements = multimesh ? 1 : MAX(info.repeat, 1u);
+		const uint32_t instances = multimesh ? surf->owner->instance_count : elements;
 
 		// The index buffer must have room for every triangle, in case they are all visible.
 		const uint64_t worst_case = uint64_t(mesh_storage->mesh_surface_get_lod_index_count(surf->surface, info.lod_index)) * instances;
@@ -2496,23 +2517,43 @@ void RenderForwardClustered::_setup_meshlet_groups(RenderListType p_render_list,
 
 		const uint32_t group_index = rl.meshlet_groups.size();
 		rl.meshlet_groups.push_back(group);
+		for (uint32_t k = 0; k < elements; k++) {
+			rl.meshlet_group[i + k] = group_index;
+		}
+
+		// Jobs of multimeshes get their own dispatch, the others share one while they follow each other.
+		MeshletDispatch *dispatch = meshlets.dispatches.is_empty() ? nullptr : &meshlets.dispatches[meshlets.dispatches.size() - 1];
+		if (multimesh || dispatch == nullptr || dispatch->list != p_render_list || dispatch->multimesh_buffer.is_valid() || dispatch->job_offset + dispatch->job_count != meshlets.jobs.size()) {
+			MeshletDispatch new_dispatch;
+			new_dispatch.list = p_render_list;
+			new_dispatch.job_offset = meshlets.jobs.size();
+			if (multimesh) {
+				RID base = surf->owner->data->base;
+				new_dispatch.multimesh_buffer = mesh_storage->_multimesh_get_buffer_rd_rid(base);
+				new_dispatch.multimesh_stride = 3 + ((surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR) ? 1 : 0) + ((surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA) ? 1 : 0);
+				uint32_t previous_offset = 0;
+				mesh_storage->_multimesh_get_motion_vectors_offsets(base, new_dispatch.multimesh_offset, previous_offset);
+			}
+			meshlets.dispatches.push_back(new_dispatch);
+			dispatch = &meshlets.dispatches[meshlets.dispatches.size() - 1];
+		}
 
 		for (uint32_t k = 0; k < instances; k++) {
-			rl.meshlet_group[i + k] = group_index;
 			for (uint32_t j = 0; j < group.chunks; j++) {
 				MeshletJob job = {};
-				job.instance_index = i + k;
+				job.instance_index = multimesh ? i : i + k;
 				job.meshlet_offset = meshlet_offset + j * MESHLET_CHUNK_SIZE;
 				job.count_and_flags = MIN(MESHLET_CHUNK_SIZE, meshlet_count - j * MESHLET_CHUNK_SIZE) | flags;
 				job.command = group.command_base + k * group.chunks + j;
 				job.first_instance = k * group.chunks + j;
 				job.phase_stride = phase_stride;
+				job.margin = margin;
+				job.multimesh_instance = multimesh ? k : 0;
 				meshlets.jobs.push_back(job);
 			}
 		}
+		dispatch->job_count += instances * group.chunks;
 	}
-
-	meshlets.list_job_range[slot][1] = meshlets.jobs.size() - meshlets.list_job_range[slot][0];
 }
 
 void RenderForwardClustered::_meshlet_cull(const RenderDataRD *p_render_data, bool p_late) {
@@ -2621,31 +2662,30 @@ void RenderForwardClustered::_meshlet_cull(const RenderDataRD *p_render_data, bo
 	RD::ComputeListID compute_list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(compute_list, meshlets.cull_pipelines[p_late ? 1 : 0]);
 
-	const RenderListType lists[2] = { RENDER_LIST_OPAQUE, RENDER_LIST_DEFERRED };
-	for (int slot = 0; slot < 2; slot++) {
-		const uint32_t job_offset = meshlets.list_job_range[slot][0];
-		const uint32_t job_count = meshlets.list_job_range[slot][1];
-		if (job_count == 0) {
+	for (const MeshletDispatch &dispatch : meshlets.dispatches) {
+		if (dispatch.job_count == 0) {
 			continue;
 		}
 
+		RID multimesh_buffer = dispatch.multimesh_buffer.is_valid() ? dispatch.multimesh_buffer : meshlets.dummy_hzb;
 		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, mesh_storage->meshlet_get_data_pool()),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, mesh_storage->meshlet_get_index_pool(RendererRD::MeshStorage::MESHLET_INDEX_POOL_16)),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, mesh_storage->meshlet_get_index_pool(RendererRD::MeshStorage::MESHLET_INDEX_POOL_32)),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC, 3, scene_state.instance_buffer[lists[slot]]._get(0u)),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC, 3, scene_state.instance_buffer[dispatch.list]._get(0u)),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, meshlets.job_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, meshlets.command_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, meshlets.index_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, meshlets.state_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, meshlets.pending_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, hzb),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, meshlets.params_buffers[p_late ? 1 : 0]));
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, meshlets.params_buffers[p_late ? 1 : 0]),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, multimesh_buffer));
 
 		rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
-		const uint32_t push_constant[4] = { job_offset, job_count, 0, 0 };
+		const uint32_t push_constant[4] = { dispatch.job_offset, dispatch.job_count, dispatch.multimesh_stride, dispatch.multimesh_offset };
 		rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
-		rd->compute_list_dispatch(compute_list, MIN(job_count, 65535u), (job_count + 65534u) / 65535u, 1);
+		rd->compute_list_dispatch(compute_list, MIN(dispatch.job_count, 65535u), (dispatch.job_count + 65534u) / 65535u, 1);
 	}
 	rd->compute_list_end();
 
@@ -2964,9 +3004,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	meshlets.collecting = meshlets.enabled && rb_data.is_valid() && !is_reflection_probe && !is_multiview && p_render_data->scene_data->view_count == 1;
 	meshlets.reverse_cull = reverse_cull;
 	meshlets.jobs.clear();
+	meshlets.dispatches.clear();
 	meshlets.command_count = 0;
 	meshlets.index_count = 0;
-	memset(meshlets.list_job_range, 0, sizeof(meshlets.list_job_range));
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
