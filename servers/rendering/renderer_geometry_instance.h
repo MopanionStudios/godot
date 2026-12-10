@@ -63,6 +63,8 @@ public:
 	virtual void set_lightmap_capture(const Color *p_sh9) = 0;
 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) = 0;
 	virtual void set_cast_double_sided_shadows(bool p_enable) = 0;
+	// Extra margin of the instance's bounds (GeometryInstance3D.extra_cull_margin), for shaders that move vertices.
+	virtual void set_extra_cull_margin(float p_margin) {}
 
 	virtual void reset_motion_vectors() = 0;
 
@@ -96,6 +98,7 @@ public:
 	bool non_uniform_scale = false;
 	float lod_model_scale = 1.0;
 	float lod_bias = 0.0;
+	float extra_cull_margin = 0.0;
 	float sorting_offset = 0.0;
 	bool use_aabb_center = true;
 
@@ -140,6 +143,7 @@ public:
 	virtual void set_surface_materials(const Vector<RID> &p_materials) override;
 	virtual void set_mesh_instance(RID p_mesh_instance) override;
 	virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
+	virtual void set_extra_cull_margin(float p_margin) override { extra_cull_margin = p_margin; }
 	virtual void set_pivot_data(float p_sorting_offset, bool p_use_aabb_center) override;
 	virtual void set_lod_bias(float p_lod_bias) override;
 	virtual void set_layer_mask(uint32_t p_layer_mask) override;

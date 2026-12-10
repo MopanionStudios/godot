@@ -69,6 +69,7 @@ instances;
 #define JOB_COUNT_MASK 0xFFu
 #define JOB_FLAG_INDEX_16 (1u << 8)
 #define JOB_FLAG_CONE_CULL (1u << 9)
+#define JOB_FLAG_MULTIMESH (1u << 10)
 
 // Must match MeshletJob in render_forward_clustered.h.
 struct Job {
@@ -78,8 +79,8 @@ struct Job {
 	uint command; // Draw of the early pass, the draw of the late pass is phase_stride after it.
 	uint first_instance; // Same for the first instance of the draw.
 	uint phase_stride;
-	uint pad0;
-	uint pad1;
+	float margin; // Extra cull margin of the instance, for shaders that move vertices.
+	uint multimesh_instance;
 };
 
 layout(set = 0, binding = 4, std430) restrict readonly buffer Jobs {
@@ -145,11 +146,17 @@ layout(set = 0, binding = 10, std140) uniform Params {
 }
 params;
 
+// The instance transforms of the multimesh of the dispatch, if any (rows of 3x4 matrices, see the scene shader).
+layout(set = 0, binding = 11, std430) restrict readonly buffer MultimeshTransforms {
+	vec4 data[];
+}
+multimesh;
+
 layout(push_constant, std430) uniform PushConstant {
 	uint job_offset;
 	uint job_count;
-	uint pad0;
-	uint pad1;
+	uint multimesh_stride; // In vec4.
+	uint multimesh_offset; // In instances.
 }
 push_constant;
 
@@ -234,15 +241,40 @@ void main() {
 		first_index = meshlet.first_index;
 		index_count = meshlet.index_count;
 
+		// The bounds in the space of the instance (after the multimesh instance transform, if any), grown by the extra
+		// cull margin of the instance.
+		vec3 local_center = meshlet.sphere.xyz;
+		float local_radius = meshlet.sphere.w;
+		vec4 cone = unpackSnorm4x8(meshlet.cone);
+		bool cone_valid = (job.count_and_flags & JOB_FLAG_CONE_CULL) != 0u && cone.w < 1.0;
+		if ((job.count_and_flags & JOB_FLAG_MULTIMESH) != 0u) {
+			uint base = (job.multimesh_instance + push_constant.multimesh_offset) * push_constant.multimesh_stride;
+			vec4 row0 = multimesh.data[base];
+			vec4 row1 = multimesh.data[base + 1u];
+			vec4 row2 = multimesh.data[base + 2u];
+			vec4 lc = vec4(local_center, 1.0);
+			local_center = vec3(dot(row0, lc), dot(row1, lc), dot(row2, lc));
+			vec3 mx = vec3(row0.x, row1.x, row2.x);
+			vec3 my = vec3(row0.y, row1.y, row2.y);
+			vec3 mz = vec3(row0.z, row1.z, row2.z);
+			vec3 lengths = vec3(length(mx), length(my), length(mz));
+			local_radius *= max(max(lengths.x, lengths.y), lengths.z);
+			// Normal cones need a rotation with a uniform scale.
+			bool uniform_scale = all(lessThan(abs(lengths - lengths.x), vec3(lengths.x * 1e-3))) && dot(cross(mx, my), mz) > 0.0;
+			cone_valid = cone_valid && uniform_scale;
+			cone.xyz = mx * cone.x + my * cone.y + mz * cone.z;
+		}
+		local_radius += job.margin;
+
 		mat3x4 xform = instances.data[job.instance_index].transform;
-		vec4 c = vec4(meshlet.sphere.xyz, 1.0);
+		vec4 c = vec4(local_center, 1.0);
 		vec3 center = vec3(dot(xform[0], c), dot(xform[1], c), dot(xform[2], c));
 		// Rows of the transform are stored, the columns of the basis are its scale.
 		vec3 basis_x = vec3(xform[0].x, xform[1].x, xform[2].x);
 		vec3 basis_y = vec3(xform[0].y, xform[1].y, xform[2].y);
 		vec3 basis_z = vec3(xform[0].z, xform[1].z, xform[2].z);
 		float scale = sqrt(max(max(dot(basis_x, basis_x), dot(basis_y, basis_y)), dot(basis_z, basis_z)));
-		float radius = meshlet.sphere.w * scale;
+		float radius = local_radius * scale;
 
 #ifdef MODE_EARLY
 		visible = true;
@@ -256,9 +288,8 @@ void main() {
 			if ((params.flags & FLAG_STATS) != 0u) {
 				atomicAdd(state.data[STATE_CULLED_FRUSTUM], 1u);
 			}
-		} else if ((job.count_and_flags & JOB_FLAG_CONE_CULL) != 0u) {
-			vec4 cone = unpackSnorm4x8(meshlet.cone);
-			if (cone.w < 1.0) {
+		} else if (cone_valid) {
+			{
 				// Only used with uniform scale and no mirroring, so the basis is a rotation times a scale.
 				vec3 axis = normalize(basis_x * cone.x + basis_y * cone.y + basis_z * cone.z);
 				bool backfacing;

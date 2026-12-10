@@ -305,12 +305,25 @@ private:
 		uint32_t command;
 		uint32_t first_instance;
 		uint32_t phase_stride;
-		uint32_t pad[2];
+		float margin; // Added to the radius of the meshlets, for shaders that move vertices (extra cull margin).
+		uint32_t multimesh_instance;
 	};
 
 	enum {
 		MESHLET_JOB_FLAG_INDEX_16 = 1 << 8,
 		MESHLET_JOB_FLAG_CONE_CULL = 1 << 9,
+		MESHLET_JOB_FLAG_MULTIMESH = 1 << 10,
+	};
+
+	// A range of jobs culled by one dispatch: the jobs of a render list that aren't in a multimesh, or the jobs of one
+	// multimesh (whose instance transforms are in its own buffer).
+	struct MeshletDispatch {
+		RenderListType list = RENDER_LIST_OPAQUE;
+		uint32_t job_offset = 0;
+		uint32_t job_count = 0;
+		RID multimesh_buffer;
+		uint32_t multimesh_stride = 0; // In vec4.
+		uint32_t multimesh_offset = 0; // In instances, where the transforms of the current frame start.
 	};
 
 	// Must match Params in meshlet_cull.glsl.
@@ -378,7 +391,7 @@ private:
 		bool collecting = false;
 		bool reverse_cull = false;
 		LocalVector<MeshletJob> jobs;
-		uint32_t list_job_range[2][2] = {}; // Opaque and deferred lists: first job and count.
+		LocalVector<MeshletDispatch> dispatches;
 		uint32_t command_count = 0;
 		uint64_t index_count = 0; // Worst case.
 
@@ -387,7 +400,7 @@ private:
 		bool occlusion = false;
 	} meshlets;
 
-	bool _is_surface_meshlet_eligible(const GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_lod, bool p_depth_pass_shared, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, uint32_t &r_flags) const;
+	bool _is_surface_meshlet_eligible(const GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_lod, bool p_depth_pass_shared, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, uint32_t &r_flags, float &r_margin) const;
 	void _setup_meshlet_groups(RenderListType p_render_list, uint32_t p_element_count);
 	void _meshlet_cull(const RenderDataRD *p_render_data, bool p_late);
 	void _meshlet_build_hzb(const RenderDataRD *p_render_data);
