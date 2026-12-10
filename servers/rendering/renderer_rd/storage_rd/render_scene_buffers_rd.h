@@ -249,6 +249,10 @@ public:
 	_FORCE_INLINE_ bool get_use_taa() const { return use_taa; }
 	_FORCE_INLINE_ bool get_use_debanding() const { return use_debanding; }
 
+	// The froxel texture of the volumetric fog in this frame (RGB: light scattered toward the camera up to each
+	// slice, A: transmittance), or an invalid RID without volumetric fog.
+	RID get_volumetric_fog_texture() const;
+
 	uint64_t get_auto_exposure_version() const { return auto_exposure_version; }
 	void set_auto_exposure_version(const uint64_t p_auto_exposure_version) { auto_exposure_version = p_auto_exposure_version; }
 

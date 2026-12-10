@@ -222,6 +222,12 @@
 				Returns the view count for the associated viewport.
 			</description>
 		</method>
+		<method name="get_volumetric_fog_texture" qualifiers="const">
+			<return type="RID" />
+			<description>
+				Returns the 3D texture of the volumetric fog for the current frame, or an empty [RID] if volumetric fog is not used. Each texel holds the light scattered toward the camera by the fog up to that depth slice (RGB) and the share of light from behind it that gets through (alpha). The texture covers the view frustum: its X and Y match the screen UV, and its Z is [code]pow(distance / Environment.volumetric_fog_length, Environment.volumetric_fog_detail_spread)[/code], so a Z of [code]1.0[/code] holds the fog in front of the sky. Valid from [constant CompositorEffect.EFFECT_CALLBACK_TYPE_PRE_OPAQUE] on, in the Forward+ renderer.
+			</description>
+		</method>
 		<method name="has_texture" qualifiers="const">
 			<return type="bool" />
 			<param index="0" name="context" type="StringName" />
