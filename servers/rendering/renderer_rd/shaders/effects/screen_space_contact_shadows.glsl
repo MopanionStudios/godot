@@ -16,6 +16,12 @@ layout(push_constant, std430) uniform Params {
 	float surface_thickness;
 	float blur;
 	float taa_frame_count;
+	float max_length; // World units, 0: no limit.
+	vec4 depth_params; // Linear depth from device depth: -(x * d + y) / (z * d + w).
+	float pixel_world_scale; // World size of a pixel at a linear depth of 1 (perspective) or anywhere (orthogonal).
+	float orthogonal;
+	float pad0;
+	float pad1;
 }
 params;
 
@@ -207,23 +213,35 @@ void main() {
 	vec4 shadow_value = vec4(1.0);
 	float hard_shadow = 1.0;
 
+	// Samples are about a pixel apart: past the maximum length (in world units, at the receiver's depth), occluders fade
+	// out, so shadows don't stretch far in the distance.
+	float max_samples = 1e10;
+	if (params.max_length > 0.0) {
+		float receiver_depth = params.orthogonal > 0.5 ? 1.0 : max(-(params.depth_params.x * sampling_depth[0] + params.depth_params.y) / (params.depth_params.z * sampling_depth[0] + params.depth_params.w), 1e-4);
+		max_samples = params.max_length / (params.pixel_world_scale * receiver_depth);
+	}
+	float fade_start = max_samples * 0.75;
+	float fade_scale = 1.0 / max(max_samples * 0.25, 1.0);
+#define LENGTH_FADE(m_i) clamp((float(m_i + 1) - fade_start) * fade_scale, 0.0, 1.0)
+
 	for (int i = 0; i < HARD_SHADOW_SAMPLES; i++) {
 		float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
-		hard_shadow = min(hard_shadow, depth_delta);
+		hard_shadow = min(hard_shadow, depth_delta + LENGTH_FADE(i));
 	}
 
 	// Main averaged samples — accumulated into 4 buckets to soften aliasing
 	for (int i = HARD_SHADOW_SAMPLES; i < SAMPLE_COUNT - FADE_OUT_SAMPLES; i++) {
 		float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
-		shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta);
+		shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta + LENGTH_FADE(i));
 	}
 
 	// Fade out samples — push distant shadow edge toward lit
 	for (int i = SAMPLE_COUNT - FADE_OUT_SAMPLES; i < SAMPLE_COUNT; i++) {
 		float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
 		float fade_out = float(i + 1 - (SAMPLE_COUNT - FADE_OUT_SAMPLES)) / float(FADE_OUT_SAMPLES + 1) * 0.75;
-		shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta + fade_out);
+		shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta + max(fade_out, LENGTH_FADE(i)));
 	}
+#undef LENGTH_FADE
 
 	// Increase base shadow contrast
 	shadow_value = clamp(shadow_value * 2.0 - 1, 0.0, 1.0);

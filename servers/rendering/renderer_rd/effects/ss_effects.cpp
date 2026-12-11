@@ -365,6 +365,12 @@ SSEffects::SSEffects() {
 			}
 
 			sscs.border_sampler = border_sampler;
+
+			Vector<String> filter_modes;
+			filter_modes.push_back("\n");
+			sscs.filter_shader.initialize(filter_modes);
+			sscs.filter_shader_version = sscs.filter_shader.version_create();
+			sscs.filter_pipeline.create_compute_pipeline(sscs.filter_shader.version_get_shader(sscs.filter_shader_version, 0));
 		}
 	}
 
@@ -495,6 +501,8 @@ SSEffects::~SSEffects() {
 			sscs.sscs_pipelines[i].free();
 		}
 		sscs.sscs_shader.version_free(sscs.sscs_shader_version);
+		sscs.filter_pipeline.free();
+		sscs.filter_shader.version_free(sscs.filter_shader_version);
 
 		RD::get_singleton()->free_rid(sscs.border_sampler);
 	}
@@ -1884,6 +1892,13 @@ void SSEffects::sscs_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers
 
 		p_render_buffers->create_texture_from_format(RB_SCOPE_SSCS, RB_SSCS, tf);
 
+		// The intermediate of the blur (one layer).
+		RD::TextureFormat tf_filter = tf;
+		tf_filter.array_layers = 1;
+		tf_filter.texture_type = RD::TEXTURE_TYPE_2D;
+		tf_filter.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT;
+		p_render_buffers->create_texture_from_format(RB_SCOPE_SSCS, RB_SSCS_FILTER, tf_filter);
+
 		{
 			RID sscs_texture = p_render_buffers->get_texture(RB_SCOPE_SSCS, RB_SSCS);
 			RD::get_singleton()->texture_clear(sscs_texture, Color(1, 0, 0, 0.0), 0, 1, 0, view_count * p_sscs_buffers.light_count);
@@ -1949,7 +1964,17 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, sscs.sscs_pipelines[p_settings.quality].get_rid());
 
-		ScreenSpaceContactShadowsPushConstant push_constant;
+		// Linear depth from device depth, and the size of a pixel, for the maximum length and the blur.
+		const Projection inverse_projection = projection.inverse();
+		const float depth_params[4] = { (float)inverse_projection.columns[2][2], (float)inverse_projection.columns[3][2], (float)inverse_projection.columns[2][3], (float)inverse_projection.columns[3][3] };
+
+		ScreenSpaceContactShadowsPushConstant push_constant = {};
+		push_constant.max_length = p_settings.max_length;
+		for (int i = 0; i < 4; i++) {
+			push_constant.depth_params[i] = depth_params[i];
+		}
+		push_constant.pixel_world_scale = 2.0f / MAX(1e-6f, float(Math::abs(projection.columns[1][1])) * float(p_sscs_buffers.size.height));
+		push_constant.orthogonal = p_projections[v].is_orthogonal() ? 1.0f : 0.0f;
 		push_constant.screen_size[0] = p_sscs_buffers.size.width;
 		push_constant.screen_size[1] = p_sscs_buffers.size.height;
 		push_constant.surface_thickness = p_settings.surface_thickness;
@@ -1973,6 +1998,30 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 		RD::get_singleton()->compute_list_dispatch(compute_list, wave_size, bound_size.x, bound_size.y);
+
+		if (p_settings.filter) {
+			// Depth-aware blur: horizontally into the intermediate, then vertically back.
+			RID filter_shader = sscs.filter_shader.version_get_shader(sscs.filter_shader_version, 0);
+			RID filter_texture = p_render_buffers->get_texture(RB_SCOPE_SSCS, RB_SSCS_FILTER);
+			ScreenSpaceContactShadowsFilterPushConstant filter_push = {};
+			filter_push.screen_size[0] = p_sscs_buffers.size.width;
+			filter_push.screen_size[1] = p_sscs_buffers.size.height;
+			for (int i = 0; i < 4; i++) {
+				filter_push.depth_params[i] = depth_params[i];
+			}
+			RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, sscs.filter_pipeline.get_rid());
+			for (int pass = 0; pass < 2; pass++) {
+				RD::get_singleton()->compute_list_add_barrier(compute_list);
+				filter_push.direction[0] = pass == 0 ? 1 : 0;
+				filter_push.direction[1] = pass == 0 ? 0 : 1;
+				RD::Uniform u_filter_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>{ sscs.border_sampler, depth_buffer });
+				RD::Uniform u_source(RD::UNIFORM_TYPE_IMAGE, 1, pass == 0 ? sscs_texture : filter_texture);
+				RD::Uniform u_dest(RD::UNIFORM_TYPE_IMAGE, 2, pass == 0 ? filter_texture : sscs_texture);
+				RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(filter_shader, 0, u_filter_depth, u_source, u_dest), 0);
+				RD::get_singleton()->compute_list_set_push_constant(compute_list, &filter_push, sizeof(filter_push));
+				RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_sscs_buffers.size.width, p_sscs_buffers.size.height, 1);
+			}
+		}
 		RD::get_singleton()->compute_list_end();
 	}
 

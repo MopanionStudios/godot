@@ -3244,6 +3244,13 @@
 			[b]Note:[/b] Screen-space contact shadows are only supported in the Forward+ renderer, not Mobile or Compatibility.
 			[b]Note:[/b] Screen-space contact shadows only affect [DirectionalLight3D] nodes that have shadows enabled. The [DirectionalLight3D] node must also have [member Light3D.shadow_contact_shadows_allow] set to [code]true[/code].
 		</member>
+		<member name="rendering/lights_and_shadows/contact_shadow/filter" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], contact shadows are blurred a little (without blurring across depth discontinuities), so their edges are smooth even without temporal antialiasing.
+		</member>
+		<member name="rendering/lights_and_shadows/contact_shadow/max_length" type="float" setter="" getter="" default="1.0">
+			The longest a contact shadow can be, in 3D units: shadows fade out past this length, so they don't stretch far in the distance (where a pixel covers more). [code]0.0[/code] disables the limit. Contact shadows are also limited in pixels by [member rendering/lights_and_shadows/contact_shadow/shadow_length].
+			With [constant DirectionalLight3D.SHADOW_VIRTUAL], contact shadows only appear where the virtual shadow map's texels are larger than the pixels.
+		</member>
 		<member name="rendering/lights_and_shadows/contact_shadow/shadow_length" type="int" setter="" getter="" default="1">
 			Controls the maximum distance contact shadows can be cast from their caster. Higher settings sample further along the shadow ray, at a moderate performance cost. Note that the effective maximum distance depends on the distance between the camera and object, as well as the 3D rendering resolution (determined by the viewport resolution multiplied by [member rendering/scaling_3d/scale]).
 		</member>

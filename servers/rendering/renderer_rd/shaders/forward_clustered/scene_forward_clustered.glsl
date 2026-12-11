@@ -2451,6 +2451,13 @@ void fragment_shader(in SceneData scene_data) {
 					float sscs_layer = float(directional_lights.data[i].sscs_index);
 #endif // USE_MULTIVIEW
 						float sscs_shadow = textureLod(sampler2DArray(sscs_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, sscs_layer), 0.0).r;
+						if (directional_lights.data[i].vsm != 0u) {
+							// A virtual shadow map resolves what's as large as its texels: contact shadows only add the detail
+							// that's smaller (where its texels are larger than the pixels), instead of doubling its shadows.
+							float pixel_world = (projection_matrix[3][3] == 1.0 ? 1.0 : -vertex.z) * 2.0 * scene_data.screen_pixel_size.y / max(abs(projection_matrix[1][1]), 1e-6);
+							float texel_world = vsm_texel_size(vsm_level_for_distance(length(vertex)));
+							sscs_shadow = mix(1.0, sscs_shadow, smoothstep(1.5, 4.0, texel_world / max(pixel_world, 1e-6)));
+						}
 
 						shadow = min(shadow, sscs_shadow);
 					}

@@ -32,6 +32,7 @@
 
 #include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/screen_space_contact_shadows.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/screen_space_contact_shadows_filter.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/screen_space_reflection.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_downsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_filter.glsl.gen.h"
@@ -72,6 +73,7 @@
 #define RB_MIP_LEVEL SNAME("mip_level")
 
 #define RB_SSCS SNAME("sscs")
+#define RB_SSCS_FILTER SNAME("sscs_filter")
 
 class RenderSceneBuffersRD;
 
@@ -183,6 +185,8 @@ public:
 	struct SSCSSettings {
 		RSE::ScreenSpaceContactShadowsLength quality = RSE::SCREEN_SPACE_CONTACT_SHADOWS_LENGTH_MEDIUM;
 		float surface_thickness = 0.01f;
+		float max_length = 1.0f; // World units, 0: no limit.
+		bool filter = true; // Depth-aware blur of the result.
 	};
 
 	void sscs_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, SSCSRenderBuffers &p_sscs_buffers, uint32_t p_contact_shadow_count);
@@ -541,7 +545,16 @@ private:
 		PipelineDeferredRD sscs_pipelines[SCREEN_SPACE_CONTACT_SHADOWS_MAX];
 		RID border_sampler;
 
+		ScreenSpaceContactShadowsFilterShaderRD filter_shader;
+		RID filter_shader_version;
+		PipelineDeferredRD filter_pipeline;
 	} sscs;
+
+	struct ScreenSpaceContactShadowsFilterPushConstant {
+		int32_t screen_size[2];
+		int32_t direction[2];
+		float depth_params[4];
+	};
 
 	struct ScreenSpaceContactShadowsPushConstant {
 		int32_t screen_size[2];
@@ -550,6 +563,11 @@ private:
 		float surface_thickness;
 		float blur;
 		float taa_frame_count;
+		float max_length;
+		float depth_params[4];
+		float pixel_world_scale;
+		float orthogonal;
+		float pad[2];
 	};
 
 	bool _screen_space_depth_pyramid_build_mips(Ref<RenderSceneBuffersRD> p_render_buffers, const StringName &p_context, const Size2i &p_size, uint32_t p_mipmaps, bool p_first_mip_from_scene_depth);

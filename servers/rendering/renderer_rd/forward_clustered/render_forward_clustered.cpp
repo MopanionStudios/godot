@@ -1895,6 +1895,8 @@ void RenderForwardClustered::_process_sscs(Ref<RenderSceneBuffersRD> p_render_bu
 	RendererRD::SSEffects::SSCSSettings settings;
 	settings.quality = RSE::ScreenSpaceContactShadowsLength(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/contact_shadow/shadow_length"));
 	settings.surface_thickness = GLOBAL_GET_CACHED(float, "rendering/lights_and_shadows/contact_shadow/surface_thickness");
+	settings.max_length = MAX(0.0f, (float)GLOBAL_GET_CACHED(float, "rendering/lights_and_shadows/contact_shadow/max_length"));
+	settings.filter = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/contact_shadow/filter");
 
 	Transform3D inverse_transform = p_transform.affine_inverse();
 
