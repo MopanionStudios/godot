@@ -3816,6 +3816,7 @@ void RenderingServer::init() {
 
 	GLOBAL_DEF_RST("rendering/meshlets/enabled", true);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/meshlets/min_triangles", PROPERTY_HINT_RANGE, "1,65536,1,or_greater"), 512);
+	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/meshlets/max_index_buffer_size_mb", PROPERTY_HINT_RANGE, "16,2048,1,suffix:MiB"), 128);
 	GLOBAL_DEF("rendering/meshlets/occlusion_culling", true);
 	GLOBAL_DEF("rendering/meshlets/print_statistics", false);
 

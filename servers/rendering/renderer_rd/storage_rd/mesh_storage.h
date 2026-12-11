@@ -645,6 +645,10 @@ public:
 	// Splits the surfaces created from now on into meshlets (see MeshletBuilder), when they have enough triangles.
 	void set_meshlets_enabled(bool p_enable, uint32_t p_min_triangles);
 	bool get_meshlets_enabled() const { return meshlets_enabled; }
+	// Meshes with fewer triangles are culled with meshlets only as MultiMesh instances (their meshlets are built from
+	// MESHLET_MULTIMESH_MIN_TRIANGLES, culling their instances).
+	uint32_t get_meshlet_min_triangles() const { return meshlet_min_triangles; }
+	static constexpr uint32_t MESHLET_MULTIMESH_MIN_TRIANGLES = 64;
 	// Buffers of the meshlet pools, they change when a pool grows (and get_meshlet_pools_version() is incremented).
 	RID meshlet_get_index_pool(MeshletIndexPool p_pool) const { return meshlet_index_pools[p_pool].buffer; }
 	RID meshlet_get_data_pool() const { return meshlet_data_pool.buffer; }

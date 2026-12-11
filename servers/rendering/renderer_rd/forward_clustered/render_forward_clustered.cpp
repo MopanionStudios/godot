@@ -2485,7 +2485,7 @@ void RenderForwardClustered::_meshlet_init() {
 	meshlets.occlusion_enabled = GLOBAL_GET("rendering/meshlets/occlusion_culling");
 	meshlets.print_stats = GLOBAL_GET("rendering/meshlets/print_statistics");
 	// Every device can bind storage buffers of at least 128 MiB.
-	meshlets.max_indices = (128u * 1024u * 1024u) / sizeof(uint32_t);
+	meshlets.max_indices = (uint64_t(CLAMP(int(GLOBAL_GET("rendering/meshlets/max_index_buffer_size_mb")), 16, 2048)) * 1024u * 1024u) / sizeof(uint32_t);
 
 	String defines;
 #ifdef REAL_T_IS_DOUBLE
@@ -2587,8 +2587,13 @@ bool RenderForwardClustered::_is_surface_meshlet_eligible(const GeometryInstance
 		r_margin = inst->extra_cull_margin;
 	}
 
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RendererRD::MeshStorage::MeshletIndexPool pool;
-	if (!RendererRD::MeshStorage::get_singleton()->mesh_surface_get_meshlets(p_surface->surface, p_lod, r_meshlet_offset, r_meshlet_count, pool)) {
+	if (!mesh_storage->mesh_surface_get_meshlets(p_surface->surface, p_lod, r_meshlet_offset, r_meshlet_count, pool)) {
+		return false;
+	}
+	// Small meshes only gain from it as MultiMesh instances (whose instances are otherwise never culled on their own).
+	if (!multimesh && mesh_storage->mesh_surface_get_lod_index_count(p_surface->surface, p_lod) / 3 < mesh_storage->get_meshlet_min_triangles()) {
 		return false;
 	}
 
@@ -2620,28 +2625,81 @@ void RenderForwardClustered::_setup_meshlet_groups(RenderListType p_render_list,
 		rl.meshlet_group[i] = UINT32_MAX;
 	}
 
+	// The eligible elements (and their repeats, or the instances of a multimesh).
+	struct Candidate {
+		uint32_t element;
+		uint32_t meshlet_offset;
+		uint32_t meshlet_count;
+		uint32_t flags;
+		float margin;
+		uint32_t triangles; // Per instance.
+		uint64_t worst_case; // Indices, if every triangle of every instance is visible.
+		bool accepted;
+	};
+	thread_local LocalVector<Candidate> candidates;
+	thread_local LocalVector<uint32_t> order;
+	candidates.clear();
 	for (uint32_t i = 0; i < p_element_count; i += MAX(rl.element_info[i].repeat, 1u)) {
 		const GeometryInstanceSurfaceDataCache *surf = rl.elements[i];
 		const RenderElementInfo &info = rl.element_info[i];
 
-		uint32_t meshlet_offset = 0;
-		uint32_t meshlet_count = 0;
-		uint32_t flags = 0;
-		float margin = 0.0;
-		if (!_is_surface_meshlet_eligible(surf, info.lod_index, !deferred, meshlet_offset, meshlet_count, flags, margin)) {
+		Candidate c = {};
+		c.element = i;
+		if (!_is_surface_meshlet_eligible(surf, info.lod_index, !deferred, c.meshlet_offset, c.meshlet_count, c.flags, c.margin)) {
 			continue;
 		}
+		const bool multimesh = c.flags & MESHLET_JOB_FLAG_MULTIMESH;
+		const uint32_t instances = multimesh ? surf->owner->instance_count : MAX(info.repeat, 1u);
+		const uint32_t index_count = mesh_storage->mesh_surface_get_lod_index_count(surf->surface, info.lod_index);
+		c.triangles = index_count / 3;
+		c.worst_case = uint64_t(index_count) * instances;
+		candidates.push_back(c);
+	}
+
+	// The index buffer must have room for every triangle, in case they are all visible. When it can't have room for all,
+	// the meshes with the most triangles per instance get it first (they gain the most from culling their meshlets), the
+	// others are drawn without culling.
+	order.resize(candidates.size());
+	for (uint32_t i = 0; i < candidates.size(); i++) {
+		order[i] = i;
+	}
+	struct ByTriangles {
+		const LocalVector<Candidate> *candidates;
+		bool operator()(uint32_t a, uint32_t b) const {
+			const Candidate &ca = (*candidates)[a];
+			const Candidate &cb = (*candidates)[b];
+			return ca.triangles != cb.triangles ? ca.triangles > cb.triangles : a < b;
+		}
+	};
+	SortArray<uint32_t, ByTriangles> sorter;
+	sorter.compare.candidates = &candidates;
+	sorter.sort(order.ptr(), order.size());
+	uint64_t budget = meshlets.index_count;
+	for (uint32_t index : order) {
+		Candidate &c = candidates[index];
+		c.accepted = budget + c.worst_case <= meshlets.max_indices;
+		if (c.accepted) {
+			budget += c.worst_case;
+		}
+	}
+
+	for (const Candidate &c : candidates) {
+		if (!c.accepted) {
+			continue; // Drawn without culling.
+		}
+		const uint32_t i = c.element;
+		const GeometryInstanceSurfaceDataCache *surf = rl.elements[i];
+		const RenderElementInfo &info = rl.element_info[i];
+		const uint32_t meshlet_offset = c.meshlet_offset;
+		const uint32_t meshlet_count = c.meshlet_count;
+		const uint32_t flags = c.flags;
+		const float margin = c.margin;
+		const uint64_t worst_case = c.worst_case;
 
 		// An element and its repeats, or the instances of a multimesh.
 		const bool multimesh = flags & MESHLET_JOB_FLAG_MULTIMESH;
 		const uint32_t elements = multimesh ? 1 : MAX(info.repeat, 1u);
 		const uint32_t instances = multimesh ? surf->owner->instance_count : elements;
-
-		// The index buffer must have room for every triangle, in case they are all visible.
-		const uint64_t worst_case = uint64_t(mesh_storage->mesh_surface_get_lod_index_count(surf->surface, info.lod_index)) * instances;
-		if (meshlets.index_count + worst_case > meshlets.max_indices) {
-			continue; // Drawn without culling.
-		}
 
 		MeshletGroup group;
 		group.element = i;

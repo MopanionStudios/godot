@@ -372,7 +372,8 @@ bool MeshStorage::_mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_su
 	if (p_mesh->blend_shape_count > 0 || (p_data.format & (RSE::ARRAY_FORMAT_BONES | RSE::ARRAY_FORMAT_WEIGHTS)) || (p_data.format & RSE::ARRAY_FLAG_USE_2D_VERTICES)) {
 		return false;
 	}
-	if (p_data.index_count / 3 < meshlet_min_triangles) {
+	// Smaller meshes too, for MultiMeshes: culling their instances on the GPU is worth it (see get_meshlet_min_triangles()).
+	if (p_data.index_count / 3 < MIN(meshlet_min_triangles, MESHLET_MULTIMESH_MIN_TRIANGLES)) {
 		return false;
 	}
 

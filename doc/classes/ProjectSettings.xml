@@ -3381,8 +3381,12 @@
 			Meshlets are used for opaque surfaces of [MeshInstance3D] and [MultiMeshInstance3D] nodes (where every instance is culled on its own), drawn in the main view (not in shadows, reflection probes, or with XR). They aren't used for particles, skinned meshes, meshes with blend shapes, or materials that write [code]POSITION[/code]. Materials that change [code]VERTEX[/code] in their vertex shader (such as wind) are only culled with meshlets if [member GeometryInstance3D.extra_cull_margin] is set on the instance, to how far they move vertices.
 			[b]Note:[/b] Only supported by the Forward+ renderer, on devices that support multi-draw indirect with a first instance. Changing this setting requires restarting the application.
 		</member>
+		<member name="rendering/meshlets/max_index_buffer_size_mb" type="int" setter="" getter="" default="128">
+			The most memory (in MiB) for the triangles of the meshlets that pass culling (see [member rendering/meshlets/enabled]). It must have room for every triangle of every culled instance, in case they are all visible: when it can't, the meshes with the most triangles per instance are culled with meshlets first, and the others are drawn without culling. Raise it for scenes with many large [MultiMeshInstance3D] nodes (such as forests); [code]print_statistics[/code] shows how many triangles are culled.
+			[b]Note:[/b] Changing this setting requires restarting the application.
+		</member>
 		<member name="rendering/meshlets/min_triangles" type="int" setter="" getter="" default="512">
-			The minimum number of triangles of a mesh surface for it to be split into meshlets (see [member rendering/meshlets/enabled]). Smaller meshes are culled as a whole, which is enough for them.
+			The minimum number of triangles of a mesh surface for a [MeshInstance3D] to be culled with meshlets (see [member rendering/meshlets/enabled]). Smaller meshes are culled as a whole, which is enough for them. As [MultiMeshInstance3D] instances, meshes from 64 triangles (such as foliage cards) are culled with meshlets too, which culls every instance on its own.
 			[b]Note:[/b] Changing this setting requires restarting the application.
 		</member>
 		<member name="rendering/meshlets/occlusion_culling" type="bool" setter="" getter="" default="true">
