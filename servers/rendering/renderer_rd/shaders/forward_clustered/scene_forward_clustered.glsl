@@ -737,16 +737,40 @@ float vsm_texel_height(int p_level, ivec2 p_texel) {
 	return vsm_caster_height(p_level, p_texel);
 }
 
+// Encoded caster heights (0: none) of the 2x2 texels from a texel of a page (not on its last row or column).
+uvec4 vsm_page_quad(uint p_entry, ivec2 p_in_page) {
+	ivec2 p = vsm_phys_origin(p_entry & VSM_PAGE_PHYS_MASK) + p_in_page;
+	return uvec4(imageLoad(vsm_pool, p).r, imageLoad(vsm_pool, p + ivec2(1, 0)).r, imageLoad(vsm_pool, p + ivec2(0, 1)).r, imageLoad(vsm_pool, p + ivec2(1, 1)).r);
+}
+
 // Bilinear comparison with the four texels around a point (in texels).
 float vsm_lit_bilinear(int p_level, vec2 p_pos, float p_height) {
 	vec2 t = p_pos - 0.5;
 	ivec2 i = ivec2(floor(t));
 	vec2 f = t - vec2(i);
-	float a = vsm_texel_lit(p_level, i, p_height);
-	float b = vsm_texel_lit(p_level, i + ivec2(1, 0), p_height);
-	float c = vsm_texel_lit(p_level, i + ivec2(0, 1), p_height);
-	float d = vsm_texel_lit(p_level, i + ivec2(1, 1), p_height);
-	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+	vec4 lit;
+	ivec2 in_page = i & ivec2(VSM_PAGE_SIZE - 1);
+	if (all(lessThan(in_page, ivec2(VSM_PAGE_SIZE - 1)))) {
+		// The four texels are in the same page (almost always): one page table lookup per layer.
+		int slot = vsm_slot(p_level, i >> VSM_PAGE_SHIFT);
+		if (slot < 0) {
+			return 1.0;
+		}
+		uvec4 best = uvec4(0u);
+		uint entry = vsm_page_table.data[slot];
+		if ((entry & VSM_PAGE_VALID) != 0u) {
+			best = vsm_page_quad(entry, in_page);
+		}
+		entry = vsm_page_table.data[VSM_SLOT_COUNT + slot];
+		if ((entry & VSM_PAGE_VALID) != 0u) {
+			best = max(best, vsm_page_quad(entry, in_page));
+		}
+		uint receiver = vsm_encode_height(p_height);
+		lit = vec4(lessThanEqual(best, uvec4(receiver))); // Order preserving encoding, 0 (none) is below everything.
+	} else {
+		lit = vec4(vsm_texel_lit(p_level, i, p_height), vsm_texel_lit(p_level, i + ivec2(1, 0), p_height), vsm_texel_lit(p_level, i + ivec2(0, 1), p_height), vsm_texel_lit(p_level, i + ivec2(1, 1), p_height));
+	}
+	return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);
 }
 
 // Whether a level has the page with a light space position (in world units) and its content.

@@ -414,7 +414,14 @@ int VirtualShadowMaps::setup(const RendererSceneRender::VSMSetup &p_setup, Rende
 	// Light space: rebuilt when the light turned more than the threshold, or the levels changed.
 	const Vector3 up = p_setup.light_transform.basis.get_column(Vector3::AXIS_Z).normalized();
 	const float first_page = first_level_size / PAGES;
-	const float level0_radius = first_level_size * 0.45f;
+	// Up to which distance level 0 is used: where its texels are about as large as a pixel (from 0.7 to 1.4 pixels in
+	// each level), so the resolution follows the view's (level_bias shifts it). Within its window of pages.
+	float level0_radius = first_level_size * 0.45f;
+	if (!p_setup.cam_orthogonal) {
+		const float pixel_scale = 2.0f / MAX(1e-6f, float(Math::abs(p_setup.cam_projection.columns[1][1])) * float(MAX(rb->get_internal_size().y, 1))); // Pixel size at a distance of 1.
+		const float texel0 = first_page / PAGE_SIZE;
+		level0_radius = CLAMP(Math::SQRT2 * texel0 / pixel_scale, first_level_size * 0.05f, first_level_size * 0.45f);
+	}
 	const float max_distance = MAX(p_setup.max_distance, 0.01f);
 	const int level_count = CLAMP(int(Math::ceil(Math::log(max_distance / level0_radius) / Math::log(2.0f) + level_bias)) + 1, 1, MAX_LEVELS);
 	const Vector3 cam_pos = p_setup.cam_transform.origin;

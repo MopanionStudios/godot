@@ -237,6 +237,8 @@ public:
 
 	// The state set up for the render in progress (null if none), and whether a light uses it.
 	Ref<VSMState> get_current() const { return current; }
+	// Forgets the state of the previous render (see RendererSceneRender::vsm_begin_render()).
+	void begin_render() { current.unref(); }
 	bool is_light_virtual(RID p_light_instance) const;
 	// Level of a view of the current state (RenderShadowData::pass - VSM_PASS_BASE).
 	// The views of the current state (index: RenderShadowData::pass - VSM_PASS_BASE).

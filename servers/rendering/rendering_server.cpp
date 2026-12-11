@@ -3712,6 +3712,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadow_maps/light_rotation_threshold", PROPERTY_HINT_RANGE, "0,10,0.01,suffix:\u00B0"), 0.5);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadow_maps/animated_shadow_distance", PROPERTY_HINT_RANGE, "0,4096,0.1,or_greater,suffix:m"), 40.0);
 	GLOBAL_DEF("rendering/lights_and_shadows/virtual_shadow_maps/print_statistics", false);
+	GLOBAL_DEF("rendering/lights_and_shadows/virtual_shadow_maps/enabled", true);
 
 	GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/lights_and_shadows/multi_bounce_occlusion/enabled"), false);
 

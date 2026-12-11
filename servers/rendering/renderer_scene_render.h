@@ -337,6 +337,9 @@ public:
 	};
 
 	virtual bool vsm_is_supported() const { return false; }
+	// Called by the scene culler at the start of every render, before its lights are set up: a light in virtual mode
+	// sets the virtual shadow map up again (see vsm_setup()), otherwise nothing of it is done for this render.
+	virtual void vsm_begin_render() {}
 	// Called by the scene culler for a directional light in virtual mode, before culling. Returns how many views to
 	// render this frame (filled in r_views, at most VSM_MAX_VIEWS), or -1 if virtual shadow maps can't be used for it
 	// (the light then uses cascades).

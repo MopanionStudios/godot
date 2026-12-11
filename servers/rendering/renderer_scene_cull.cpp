@@ -3561,6 +3561,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		cull.shadow_count = 0;
 		cull.vsm.shadow_index = -1;
 		cull.vsm.view_count = 0;
+		scene_render->vsm_begin_render();
 
 		Vector<Instance *> lights_with_shadow;
 

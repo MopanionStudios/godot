@@ -3317,11 +3317,14 @@
 		<member name="rendering/lights_and_shadows/virtual_shadow_maps/animated_shadow_distance" type="float" setter="" getter="" default="40.0">
 			Distance from the camera within which shadow casters that animate (skinned meshes, particles, and materials that move their vertices with [code]TIME[/code], such as foliage swaying in the wind) or moved in the last half second are kept in the dynamic layer of virtual shadow maps (see [constant DirectionalLight3D.SHADOW_VIRTUAL]): they are rendered again every frame, on their own, over the static layer, which stays cached. Beyond this distance, animated casters keep the pose they had when last rendered, and moving ones render the static layer again where they go. Set it to [code]0.0[/code] to keep all casters in the static layer.
 		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadow_maps/enabled" type="bool" setter="" getter="" default="true">
+			If [code]false[/code], [DirectionalLight3D] nodes in [constant DirectionalLight3D.SHADOW_VIRTUAL] mode use 4 cascades instead (like with the Mobile renderer), and nothing of virtual shadow maps is done. Can be changed at runtime, for example for a quality setting.
+		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadow_maps/first_level_size" type="float" setter="" getter="" default="16.0">
-			World size of the finest level of virtual shadow maps (32×32 pages of 128×128 texels, around the camera). Each next level is twice as large. Smaller values give sharper shadows near the camera; each level is used up to a distance of about 0.45 times its size.
+			World size of the finest level of virtual shadow maps (32×32 pages of 128×128 texels, around the camera). Each next level is twice as large. Smaller values give sharper shadows near the camera. Each distance uses the level whose texels are about as large as a pixel there (see [member rendering/lights_and_shadows/virtual_shadow_maps/level_bias]), the finest one up to 0.45 times its size at most.
 		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadow_maps/level_bias" type="float" setter="" getter="" default="0.0">
-			Shifts which level of a virtual shadow map each distance uses. Positive values use coarser levels (blurrier, fewer pages to render); negative values use finer ones.
+			Shifts which level of a virtual shadow map each distance uses. By default, a texel is about as large as a pixel (0.7 to 1.4 pixels), whatever the resolution and field of view. Positive values use coarser levels (blurrier, fewer pages to render: [code]1.0[/code] renders about 4 times fewer texels); negative values use finer ones (sharper, more pages).
 		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadow_maps/light_rotation_threshold" type="float" setter="" getter="" default="0.5">
 			Angle (in degrees) the light must turn before a virtual shadow map is rendered again from the new direction. Until then, its shadows keep the previous direction. Rendering again renders every page, so a slowly moving sun (time of day) should use a threshold that makes this rare.

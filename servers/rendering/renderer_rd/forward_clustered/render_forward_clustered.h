@@ -1124,6 +1124,7 @@ public:
 	virtual bool gpu_occlusion_is_supported() const override { return true; }
 
 	virtual bool vsm_is_supported() const override;
+	virtual void vsm_begin_render() override;
 	virtual int vsm_setup(const VSMSetup &p_setup, VSMView *r_views) override;
 	virtual void vsm_add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count, const AABB *p_layer_changes, uint32_t p_layer_change_count) override;
 

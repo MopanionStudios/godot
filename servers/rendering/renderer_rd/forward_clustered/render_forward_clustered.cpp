@@ -4093,7 +4093,13 @@ void RenderForwardClustered::_render_vsm_view(RID p_light, int p_view, const Pag
 }
 
 bool RenderForwardClustered::vsm_is_supported() const {
-	return vsm != nullptr;
+	return vsm != nullptr && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/virtual_shadow_maps/enabled");
+}
+
+void RenderForwardClustered::vsm_begin_render() {
+	if (vsm) {
+		vsm->begin_render();
+	}
 }
 
 int RenderForwardClustered::vsm_setup(const VSMSetup &p_setup, VSMView *r_views) {
