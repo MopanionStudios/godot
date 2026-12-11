@@ -761,10 +761,13 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				const MeshletGroup &group = p_params->meshlet_groups[meshlet_group];
 				push_constant.meshlet_chunks = group.chunks;
 				push_constant.meshlet_phase_stride = group.chunks * group.instances;
+				push_constant.meshlet_command_base = group.command_base;
 			} else {
 				push_constant.meshlet_chunks = 0;
 				push_constant.meshlet_phase_stride = 0;
+				push_constant.meshlet_command_base = 0;
 			}
+			push_constant.lod_index = element_info.lod_index;
 
 			size_t push_constant_size = 0;
 			if (pipeline_key.ubershader) {
@@ -968,7 +971,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		}
 	}
 
-	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
+	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || _is_meshlet_debug_draw()) {
 		scene_state.ubo.ss_effects_flags = 0;
 	} else if (p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
 		scene_state.ubo.ssao_ao_affect = environment_get_ssao_ao_channel_affect(p_render_data->environment);
@@ -2443,6 +2446,19 @@ void RenderForwardClustered::_render_deferred_tiles(const RenderDataRD *p_render
 
 /* Meshlet culling */
 
+bool RenderForwardClustered::_is_meshlet_debug_draw() const {
+	const RSE::ViewportDebugDraw mode = get_debug_draw_mode();
+	return mode >= RSE::VIEWPORT_DEBUG_DRAW_MESHLETS && mode <= RSE::VIEWPORT_DEBUG_DRAW_MESHLET_LOD;
+}
+
+void RenderForwardClustered::_add_meshlet_debug_uniforms(LocalVector<RD::Uniform> &r_uniforms) const {
+	// The meshlet draws, and the meshlet of every triangle they draw (for the meshlet debug view, see meshlet_cull.glsl).
+	RID commands = meshlets.command_buffer.is_valid() ? meshlets.command_buffer : scene_shader.default_vec4_xform_buffer;
+	RID ids = meshlets.debug_id_buffer.is_valid() ? meshlets.debug_id_buffer : scene_shader.default_vec4_xform_buffer;
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 44, commands));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 45, ids));
+}
+
 void RenderForwardClustered::_meshlet_init() {
 	RD *rd = RD::get_singleton();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
@@ -2518,7 +2534,7 @@ void RenderForwardClustered::_meshlet_free() {
 		}
 		meshlets.hzb_shader.version_free(meshlets.hzb_shader_version);
 	}
-	for (RID rid : { meshlets.job_buffer, meshlets.command_buffer, meshlets.index_buffer, meshlets.pending_buffer, meshlets.state_buffer, meshlets.params_buffers[0], meshlets.params_buffers[1], meshlets.dummy_hzb }) {
+	for (RID rid : { meshlets.job_buffer, meshlets.command_buffer, meshlets.index_buffer, meshlets.pending_buffer, meshlets.state_buffer, meshlets.params_buffers[0], meshlets.params_buffers[1], meshlets.dummy_hzb, meshlets.debug_id_buffer }) {
 		if (rid.is_valid()) {
 			rd->free_rid(rid);
 		}
@@ -2763,6 +2779,25 @@ void RenderForwardClustered::_meshlet_cull(const RenderDataRD *p_render_data, bo
 	if (meshlets.print_stats) {
 		params.flags |= MESHLET_CULL_FLAG_STATS;
 	}
+	RID debug_ids = meshlets.dummy_hzb;
+	if (_is_meshlet_debug_draw()) {
+		// The meshlet debug view reads the meshlet of every triangle.
+		if (!p_late && meshlets.debug_id_capacity < meshlets.index_capacity / 3) {
+			if (meshlets.debug_id_buffer.is_valid()) {
+				rd->free_rid(meshlets.debug_id_buffer);
+			}
+			meshlets.debug_id_capacity = meshlets.index_capacity / 3;
+			meshlets.debug_id_buffer = rd->storage_buffer_create(MAX(meshlets.debug_id_capacity, 1u) * sizeof(uint32_t));
+		}
+		if (meshlets.debug_id_buffer.is_valid()) {
+			params.flags |= MESHLET_CULL_FLAG_DEBUG_IDS;
+			debug_ids = meshlets.debug_id_buffer;
+		}
+	} else if (meshlets.debug_id_buffer.is_valid()) {
+		rd->free_rid(meshlets.debug_id_buffer);
+		meshlets.debug_id_buffer = RID();
+		meshlets.debug_id_capacity = 0;
+	}
 	params.hzb_size[0] = MAX(rb_data->meshlet_hzb_size.x, 1);
 	params.hzb_size[1] = MAX(rb_data->meshlet_hzb_size.y, 1);
 	params.hzb_level_count = MAX(rb_data->meshlet_hzb_levels, 1u);
@@ -2800,7 +2835,8 @@ void RenderForwardClustered::_meshlet_cull(const RenderDataRD *p_render_data, bo
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, meshlets.pending_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, hzb),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, meshlets.params_buffers[p_late ? 1 : 0]),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, multimesh_buffer));
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, multimesh_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, debug_ids));
 
 		rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
 		const uint32_t push_constant[4] = { dispatch.job_offset, dispatch.job_count, dispatch.multimesh_stride, dispatch.multimesh_offset };
@@ -2982,7 +3018,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rb->has_custom_data(RB_SCOPE_HDDAGI) &&
 			p_render_data->environment.is_valid() &&
 			environment_get_hddagi_enabled(p_render_data->environment) &&
-			get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED &&
+			get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && !_is_meshlet_debug_draw() &&
 			(environment_get_hddagi_screen_probes_enabled(p_render_data->environment));
 
 	// check if we need motion vectors
@@ -3062,7 +3098,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 
 		if (p_render_data->environment.is_valid()) {
-			if (environment_get_hddagi_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
+			if (environment_get_hddagi_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && !_is_meshlet_debug_draw()) {
 				using_hddagi = rb->has_custom_data(RB_SCOPE_HDDAGI);
 			}
 			if (environment_get_ssr_enabled(p_render_data->environment)) {
@@ -5281,6 +5317,8 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(u_pool);
 	}
 
+	_add_meshlet_debug_uniforms(uniforms);
+
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.get_default_shader_rd(is_multiview), RENDER_PASS_UNIFORM_SET, uniforms);
 }
 
@@ -5509,6 +5547,8 @@ RID RenderForwardClustered::_setup_hddagi_render_pass_uniform_set(RID p_albedo_t
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 42, vsm->get_page_table_buffer()));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 43, vsm->get_pool()));
 	}
+
+	_add_meshlet_debug_uniforms(uniforms);
 
 	return RD::get_singleton()->uniform_set_create(uniforms, scene_shader.default_shader_hddagi_rd, RENDER_PASS_UNIFORM_SET);
 }

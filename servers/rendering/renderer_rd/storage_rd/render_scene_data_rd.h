@@ -112,7 +112,8 @@ private:
 		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 6,
 		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 7,
 		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 8, // Only used by Forward+ renderer.
-		SCENE_DATA_FLAGS_MAX
+		SCENE_DATA_FLAGS_MESHLET_DEBUG_SHIFT = 9, // 3 bits: the meshlet debug view, 0: none (Forward+ only).
+		SCENE_DATA_FLAGS_MAX = 1 << 12
 	};
 
 	// This struct is loaded into Set 1 - Binding 0, populated at start of rendering a frame, must match with shader code

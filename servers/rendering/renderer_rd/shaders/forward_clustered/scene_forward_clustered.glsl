@@ -167,6 +167,12 @@ layout(location = 9) out float dp_clip;
 
 layout(location = 10) out flat uint instance_index_interp;
 
+#if !defined(MODE_RENDER_DEPTH)
+// The instance index of the draw, for the meshlet debug views (location 9 is only used by depth passes, custom
+// varyings start at 15).
+layout(location = 9) out flat uint draw_instance_interp;
+#endif
+
 #ifdef MODE_DEFERRED_VISIBILITY
 // Visibility buffer ID of the instance (relative to the deferred render list).
 layout(location = 9) out flat uint deferred_id_interp;
@@ -232,6 +238,9 @@ void main() {
 	}
 
 	instance_index_interp = instance_index;
+#if !defined(MODE_RENDER_DEPTH)
+	draw_instance_interp = uint(gl_InstanceIndex);
+#endif
 
 #ifdef MODE_DEFERRED_VISIBILITY
 	// Instances of a multimesh share the instance data, so they are told apart by their index.
@@ -460,6 +469,9 @@ layout(location = 9) in float dp_clip;
 #endif
 
 FRAGMENT_INPUT_FLAT(10) uint instance_index_interp;
+#if !defined(MODE_RENDER_DEPTH)
+FRAGMENT_INPUT_FLAT(9) uint draw_instance_interp;
+#endif
 /* clang-format on */
 
 #ifdef USE_LIGHTMAP
@@ -3088,6 +3100,63 @@ void main() {
 
 #else // !MODE_DEFERRED_RESOLVE
 
+#if !defined(MODE_RENDER_DEPTH)
+
+// Meshlet debug views (see RSE::VIEWPORT_DEBUG_DRAW_MESHLETS and the ones after it).
+
+uint meshlet_debug_hash(uint p_value) {
+	// PCG.
+	uint state = p_value * 747796405u + 2891336453u;
+	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
+}
+
+// A bright color, picked by a value (sRGB).
+vec3 meshlet_debug_hash_color(uint p_value) {
+	uint h = meshlet_debug_hash(p_value);
+	float hue = float(h & 0xFFFFu) / 65536.0;
+	vec3 rgb = clamp(abs(fract(vec3(hue) + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+	float saturation = 0.55 + 0.45 * float((h >> 16u) & 0xFFu) / 255.0;
+	float value = 0.7 + 0.3 * float(h >> 24u) / 255.0;
+	return value * mix(vec3(1.0), rgb, saturation);
+}
+
+// The color of a fragment in a meshlet debug view (sRGB).
+vec3 meshlet_debug_color(uint p_view) {
+	bool meshlet = draw_call.meshlet_chunks != 0u;
+	// Meshlet draws tell their draws apart with the instance index (see meshlet_cull.glsl).
+	uint draw_instance = draw_instance_interp;
+	uint multimesh_instance = 0u;
+	if (sc_multimesh()) {
+		multimesh_instance = 1u + (meshlet ? (draw_instance % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks : draw_instance);
+	}
+	uint instance_key = meshlet_debug_hash(instance_index_interp ^ meshlet_debug_hash(multimesh_instance));
+
+	if (p_view == 1u) {
+		// Meshlets: the meshlet each triangle was copied from by the culling pass.
+		if (!meshlet) {
+			return vec3(0.3);
+		}
+		uint command = draw_call.meshlet_command_base + draw_instance;
+		uint triangle = meshlet_debug_commands.data[command * 5u + 2u] / 3u + uint(gl_PrimitiveID);
+		return meshlet_debug_hash_color(meshlet_debug_ids.data[triangle] ^ instance_key);
+	} else if (p_view == 2u) {
+		// Triangles.
+		return meshlet_debug_hash_color(instance_key ^ meshlet_debug_hash(draw_instance ^ meshlet_debug_hash(uint(gl_PrimitiveID))));
+	} else if (p_view == 3u) {
+		// Instances.
+		return meshlet_debug_hash_color(instance_key);
+	} else if (p_view == 4u) {
+		// Mask: drawn with meshlets or not.
+		return meshlet ? vec3(0.2, 0.85, 0.25) : vec3(0.85, 0.2, 0.15);
+	}
+	// LOD: green (full detail), yellow, orange, red, magenta, blue. Darker without meshlets.
+	const vec3 lod_colors[6] = vec3[](vec3(0.2, 0.85, 0.25), vec3(0.9, 0.9, 0.2), vec3(1.0, 0.55, 0.1), vec3(0.95, 0.2, 0.15), vec3(0.85, 0.25, 0.85), vec3(0.25, 0.4, 1.0));
+	return lod_colors[min(draw_call.lod_index, 5u)] * (meshlet ? 1.0 : 0.5);
+}
+
+#endif // !MODE_RENDER_DEPTH
+
 void main() {
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;
@@ -3104,7 +3173,26 @@ void main() {
 	}
 #endif
 
+#if !defined(MODE_RENDER_DEPTH)
+	// Meshlet debug views: flat shaded, brighter facing the camera (derivatives taken before the material can discard).
+	vec3 face_normal = normalize(cross(dFdx(vertex_interp), dFdy(vertex_interp)));
+#endif
+
 	fragment_shader(scene_data_block.data);
+
+#if !defined(MODE_RENDER_DEPTH)
+	uint meshlet_debug_view = (scene_data_block.data.flags >> SCENE_DATA_FLAGS_MESHLET_DEBUG_SHIFT) & 7u;
+	if (meshlet_debug_view != 0u) {
+		float shade = 0.3 + 0.7 * abs(face_normal.z);
+		vec3 debug_color = pow(meshlet_debug_color(meshlet_debug_view), vec3(2.2)) * shade;
+#ifdef MODE_SEPARATE_SPECULAR
+		diffuse_buffer = vec4(debug_color, 0.0);
+		specular_buffer = vec4(0.0);
+#else
+		frag_color = vec4(debug_color, 1.0);
+#endif
+	}
+#endif
 
 #ifdef MODE_DEFERRED_VISIBILITY
 	deferred_visibility_output = uvec2(deferred_id_interp + 1u, uint(gl_PrimitiveID));

@@ -12,6 +12,8 @@
 #define SCENE_DATA_FLAGS_USE_UV2_MATERIAL (1 << 6)
 #define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 7)
 #define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 8)
+// The meshlet debug view (3 bits, 0: none, see RenderSceneDataRD::update_ubo()).
+#define SCENE_DATA_FLAGS_MESHLET_DEBUG_SHIFT 9
 
 struct SceneData {
 	mat4 projection_matrix;

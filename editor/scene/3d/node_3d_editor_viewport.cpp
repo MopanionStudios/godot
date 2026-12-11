@@ -4654,7 +4654,12 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 		case VIEW_DISPLAY_DEBUG_CLUSTER_REFLECTION_PROBES:
 		case VIEW_DISPLAY_DEBUG_OCCLUDERS:
 		case VIEW_DISPLAY_MOTION_VECTORS:
-		case VIEW_DISPLAY_INTERNAL_BUFFER: {
+		case VIEW_DISPLAY_INTERNAL_BUFFER:
+		case VIEW_DISPLAY_DEBUG_MESHLETS:
+		case VIEW_DISPLAY_DEBUG_MESHLET_TRIANGLES:
+		case VIEW_DISPLAY_DEBUG_MESHLET_INSTANCES:
+		case VIEW_DISPLAY_DEBUG_MESHLET_MASK:
+		case VIEW_DISPLAY_DEBUG_MESHLET_LOD: {
 			static const int display_options[] = {
 				VIEW_DISPLAY_NORMAL,
 				VIEW_DISPLAY_WIREFRAME,
@@ -4685,6 +4690,11 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				VIEW_DISPLAY_DEBUG_OCCLUDERS,
 				VIEW_DISPLAY_MOTION_VECTORS,
 				VIEW_DISPLAY_INTERNAL_BUFFER,
+				VIEW_DISPLAY_DEBUG_MESHLETS,
+				VIEW_DISPLAY_DEBUG_MESHLET_TRIANGLES,
+				VIEW_DISPLAY_DEBUG_MESHLET_INSTANCES,
+				VIEW_DISPLAY_DEBUG_MESHLET_MASK,
+				VIEW_DISPLAY_DEBUG_MESHLET_LOD,
 				VIEW_MAX
 			};
 			static const Viewport::DebugDraw debug_draw_modes[] = {
@@ -4717,6 +4727,11 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				Viewport::DEBUG_DRAW_OCCLUDERS,
 				Viewport::DEBUG_DRAW_MOTION_VECTORS,
 				Viewport::DEBUG_DRAW_INTERNAL_BUFFER,
+				Viewport::DEBUG_DRAW_MESHLETS,
+				Viewport::DEBUG_DRAW_MESHLET_TRIANGLES,
+				Viewport::DEBUG_DRAW_MESHLET_INSTANCES,
+				Viewport::DEBUG_DRAW_MESHLET_MASK,
+				Viewport::DEBUG_DRAW_MESHLET_LOD,
 			};
 
 			for (int idx = 0; display_options[idx] != VIEW_MAX; idx++) {
@@ -7066,6 +7081,17 @@ Node3DEditorViewport::Node3DEditorViewport(Node3DEditor *p_spatial_editor, int p
 			TTRC("Represents motion vectors with colored lines in the direction of motion. Gray dots represent areas with no per-pixel motion."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Internal Buffer"), VIEW_DISPLAY_INTERNAL_BUFFER, SupportedRenderingMethods::FORWARD_PLUS_MOBILE,
 			TTRC("Shows the scene rendered in linear colorspace before any tonemapping or post-processing."));
+	display_submenu->add_separator();
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Meshlets"), VIEW_DISPLAY_DEBUG_MESHLETS, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Draws every meshlet in its own color. Geometry drawn without meshlets is gray.\nRequires meshlets to be enabled in the Project Settings (Rendering > Meshlets)."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Meshlet Triangles"), VIEW_DISPLAY_DEBUG_MESHLET_TRIANGLES, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Draws every triangle in its own color, to show how dense the geometry is."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Meshlet Instances"), VIEW_DISPLAY_DEBUG_MESHLET_INSTANCES, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Draws every instance (including every MultiMesh instance) in its own color."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Meshlet Mask"), VIEW_DISPLAY_DEBUG_MESHLET_MASK, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Draws geometry culled and drawn with meshlets in green, and other geometry in red."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Meshlet LOD"), VIEW_DISPLAY_DEBUG_MESHLET_LOD, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Draws geometry by the mesh level of detail in use: green (full detail), then yellow, orange, red, magenta and blue for coarser levels. Meshlets are bright, other geometry is darker."));
 	view_display_menu->get_popup()->add_submenu_node_item(TTRC("Display Advanced..."), display_submenu, VIEW_DISPLAY_ADVANCED);
 
 	view_display_menu->get_popup()->add_separator();

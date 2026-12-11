@@ -768,6 +768,26 @@
 			Draws the atlas used by [AreaLight3D] nodes in the upper left quadrant of the [Viewport].
 			[b]Note:[/b] Only supported when using the Forward+ or Mobile rendering method.
 		</constant>
+		<constant name="DEBUG_DRAW_MESHLETS" value="29" enum="DebugDraw">
+			Draws every meshlet in its own color, with simple shading. Geometry drawn without meshlets is gray. See [member ProjectSettings.rendering/meshlets/enabled].
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="DEBUG_DRAW_MESHLET_TRIANGLES" value="30" enum="DebugDraw">
+			Draws every triangle in its own color, with simple shading, to show how dense the geometry is.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="DEBUG_DRAW_MESHLET_INSTANCES" value="31" enum="DebugDraw">
+			Draws every instance in its own color, with simple shading. Every instance of a [MultiMesh] gets its own color.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="DEBUG_DRAW_MESHLET_MASK" value="32" enum="DebugDraw">
+			Draws geometry that is culled and drawn with meshlets in green, and other geometry in red.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="DEBUG_DRAW_MESHLET_LOD" value="33" enum="DebugDraw">
+			Draws geometry in a color for the mesh level of detail in use: green for full detail, then yellow, orange, red, magenta and blue for coarser levels. Geometry drawn with meshlets is brighter than the rest.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
 		<constant name="DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_NEAREST" value="0" enum="DefaultCanvasItemTextureFilter">
 			The texture filter reads from the nearest pixel only. This makes the texture look pixelated from up close, and grainy from a distance (due to mipmaps not being sampled).
 		</constant>

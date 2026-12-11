@@ -346,6 +346,7 @@ private:
 		MESHLET_CULL_FLAG_OCCLUSION = 1 << 0,
 		MESHLET_CULL_FLAG_ORTHOGONAL = 1 << 1,
 		MESHLET_CULL_FLAG_STATS = 1 << 2,
+		MESHLET_CULL_FLAG_DEBUG_IDS = 1 << 3, // Write the meshlet of every triangle (for the meshlet debug view).
 	};
 
 	enum {
@@ -387,6 +388,8 @@ private:
 		RID state_buffer;
 		RID params_buffers[2]; // Early, late.
 		RID dummy_hzb;
+		RID debug_id_buffer; // The meshlet of every triangle of index_buffer, for the meshlet debug view.
+		uint32_t debug_id_capacity = 0; // In triangles.
 
 		// Filled when filling the instance data of the main view.
 		bool collecting = false;
@@ -401,6 +404,8 @@ private:
 		bool occlusion = false;
 	} meshlets;
 
+	bool _is_meshlet_debug_draw() const;
+	void _add_meshlet_debug_uniforms(LocalVector<RD::Uniform> &r_uniforms) const;
 	bool _is_surface_meshlet_eligible(const GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_lod, bool p_depth_pass_shared, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, uint32_t &r_flags, float &r_margin) const;
 	void _setup_meshlet_groups(RenderListType p_render_list, uint32_t p_element_count);
 	void _meshlet_cull(const RenderDataRD *p_render_data, bool p_late);
@@ -535,6 +540,8 @@ private:
 			uint32_t multimesh_motion_vectors_previous_offset;
 			uint32_t meshlet_chunks; // Meshlet draws only (see meshlet_cull.glsl).
 			uint32_t meshlet_phase_stride;
+			uint32_t meshlet_command_base; // Meshlet draws: their first draw in the meshlet draw buffer.
+			uint32_t lod_index; // For the meshlet debug views.
 			PushConstantUbershader ubershader;
 		};
 
@@ -652,15 +659,15 @@ private:
 			uint32_t multimesh_motion_vectors_previous_offset;
 			uint32_t meshlet_chunks;
 			uint32_t meshlet_phase_stride;
+			uint32_t meshlet_command_base; // Meshlet batches: their first draw in the meshlet draw buffer.
+			uint32_t lod_index;
 			uint32_t id_first;
 			uint32_t id_count;
 			uint32_t vertex_count;
 			uint32_t surface_format;
 			float pixel_to_ndc[2];
 			uint32_t batch; // Element index of the batch, where its draw arguments are (see deferred_tiles.glsl).
-			uint32_t meshlet_command_base; // Meshlet batches: their first draw in the meshlet draw buffer.
 			uint32_t index_offset; // Regular batches: first index of the LOD in the index buffer.
-			uint32_t pad;
 		};
 
 		struct ShadowPass {

@@ -128,6 +128,7 @@ hzb;
 #define FLAG_OCCLUSION (1u << 0)
 #define FLAG_ORTHOGONAL (1u << 1)
 #define FLAG_STATS (1u << 2)
+#define FLAG_DEBUG_IDS (1u << 3)
 
 layout(set = 0, binding = 10, std140) uniform Params {
 	mat4 view_projection; // World to clip space of this frame.
@@ -151,6 +152,12 @@ layout(set = 0, binding = 11, std430) restrict readonly buffer MultimeshTransfor
 	vec4 data[];
 }
 multimesh;
+
+// For the meshlet debug view: the meshlet (index in the meshlet pool) of every triangle copied to out_indices.
+layout(set = 0, binding = 12, std430) restrict writeonly buffer OutMeshletIDs {
+	uint data[];
+}
+out_meshlet_ids;
 
 layout(push_constant, std430) uniform PushConstant {
 	uint job_offset;
@@ -410,6 +417,11 @@ void main() {
 		uint dst = s_base + s_scan[m] - n;
 		for (uint i = t; i < n; i += CHUNK_SIZE) {
 			out_indices.data[dst + i] = read_index(src + i, index_16);
+		}
+		if ((params.flags & FLAG_DEBUG_IDS) != 0u) {
+			for (uint i = t; i < n / 3u; i += CHUNK_SIZE) {
+				out_meshlet_ids.data[dst / 3u + i] = job.meshlet_offset + m;
+			}
 		}
 	}
 }

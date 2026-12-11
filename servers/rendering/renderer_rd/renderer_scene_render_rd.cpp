@@ -1008,6 +1008,11 @@ bool RendererSceneRenderRD::_debug_draw_can_use_effects(RSE::ViewportDebugDraw p
 		case RSE::VIEWPORT_DEBUG_DRAW_CLUSTER_DECALS:
 		case RSE::VIEWPORT_DEBUG_DRAW_CLUSTER_REFLECTION_PROBES:
 		case RSE::VIEWPORT_DEBUG_DRAW_INTERNAL_BUFFER:
+		case RSE::VIEWPORT_DEBUG_DRAW_MESHLETS:
+		case RSE::VIEWPORT_DEBUG_DRAW_MESHLET_TRIANGLES:
+		case RSE::VIEWPORT_DEBUG_DRAW_MESHLET_INSTANCES:
+		case RSE::VIEWPORT_DEBUG_DRAW_MESHLET_MASK:
+		case RSE::VIEWPORT_DEBUG_DRAW_MESHLET_LOD:
 			can_use_effects = false;
 			break;
 		// Modes that draws information over part of the viewport needs camera effects because we see partially the normal draw mode.
@@ -1476,14 +1481,15 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 
 	PagedArray<RID> empty;
 
-	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
+	const bool meshlet_debug = get_debug_draw_mode() >= RSE::VIEWPORT_DEBUG_DRAW_MESHLETS && get_debug_draw_mode() <= RSE::VIEWPORT_DEBUG_DRAW_MESHLET_LOD;
+	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW || meshlet_debug) {
 		render_data.lights = &empty;
 		render_data.reflection_probes = &empty;
 		render_data.voxel_gi_instances = &empty;
 		render_data.lightmaps = &empty;
 	}
 
-	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_PSSM_SPLITS) {
+	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_PSSM_SPLITS || meshlet_debug) {
 		render_data.decals = &empty;
 	}
 

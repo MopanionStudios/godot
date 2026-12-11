@@ -172,7 +172,7 @@ void deferred_setup_triangle(uint p_local, uint p_primitive) {
 	uint first_index = draw_call.deferred_index_offset + p_primitive * 3u;
 	if (draw_call.meshlet_chunks != 0u) {
 		// Meshlet batches have one ID per draw, and the triangles of each draw were copied to the meshlet index buffer.
-		first_index = deferred_meshlet_commands.data[(draw_call.deferred_meshlet_command_base + p_local) * 5u + 2u] + p_primitive * 3u;
+		first_index = deferred_meshlet_commands.data[(draw_call.meshlet_command_base + p_local) * 5u + 2u] + p_primitive * 3u;
 		p_local = (p_local % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks;
 	}
 

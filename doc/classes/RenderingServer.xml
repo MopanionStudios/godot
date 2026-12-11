@@ -5768,6 +5768,26 @@
 			Internal buffer is drawn instead of regular scene so you can see the per-pixel output that will be used by post-processing effects.
 			[b]Note:[/b] Only supported when using the Forward+ or Mobile rendering methods.
 		</constant>
+		<constant name="VIEWPORT_DEBUG_DRAW_MESHLETS" value="29" enum="ViewportDebugDraw">
+			Every meshlet is drawn in its own color. Geometry drawn without meshlets is gray. See [member ProjectSettings.rendering/meshlets/enabled].
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="VIEWPORT_DEBUG_DRAW_MESHLET_TRIANGLES" value="30" enum="ViewportDebugDraw">
+			Every triangle is drawn in its own color, to show how dense the geometry is.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="VIEWPORT_DEBUG_DRAW_MESHLET_INSTANCES" value="31" enum="ViewportDebugDraw">
+			Every instance is drawn in its own color. Every instance of a [MultiMesh] gets its own color.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="VIEWPORT_DEBUG_DRAW_MESHLET_MASK" value="32" enum="ViewportDebugDraw">
+			Geometry that is culled and drawn with meshlets is drawn in green, other geometry in red.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="VIEWPORT_DEBUG_DRAW_MESHLET_LOD" value="33" enum="ViewportDebugDraw">
+			Geometry is drawn in a color for the mesh level of detail in use: green for full detail, then yellow, orange, red, magenta and blue for coarser levels. Geometry drawn with meshlets is brighter than the rest.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
 		<constant name="VIEWPORT_VRS_DISABLED" value="0" enum="ViewportVRSMode">
 			Variable rate shading is disabled.
 		</constant>

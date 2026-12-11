@@ -32,6 +32,10 @@ layout(push_constant, std430) uniform DrawCall {
 	// of each culling phase. Zero for regular draws.
 	uint meshlet_chunks;
 	uint meshlet_phase_stride;
+	// Meshlet draws: the first draw of the batch in the meshlet draw buffer.
+	uint meshlet_command_base;
+	// The mesh LOD drawn (for the meshlet debug views).
+	uint lod_index;
 #ifdef UBERSHADER
 	uint sc_packed_0;
 	uint sc_packed_1;
@@ -49,11 +53,8 @@ layout(push_constant, std430) uniform DrawCall {
 	vec2 deferred_pixel_to_ndc;
 	// Where the draw arguments of the batch are, with the offset of its tiles (see deferred_tiles.glsl).
 	uint deferred_batch;
-	// Meshlet batches: the first draw of the batch in the meshlet draw buffer.
-	uint deferred_meshlet_command_base;
 	// Regular batches: the first index of the LOD in the index buffer.
 	uint deferred_index_offset;
-	uint deferred_pad0;
 #endif
 }
 draw_call;
@@ -561,6 +562,18 @@ layout(r32ui, set = 1, binding = 43) uniform restrict uimage2D vsm_pool;
 
 #define VSM_SAMPLING
 #include "../virtual_shadow_maps_functions_inc.glsl"
+
+/* Meshlet debug views: the meshlet draws, and the meshlet of each triangle they copied (see meshlet_cull.glsl). */
+
+layout(set = 1, binding = 44, std430) restrict readonly buffer MeshletDebugCommands {
+	uint data[];
+}
+meshlet_debug_commands;
+
+layout(set = 1, binding = 45, std430) restrict readonly buffer MeshletDebugIDs {
+	uint data[];
+}
+meshlet_debug_ids;
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
 	float roughness = p_normal_roughness.w;
