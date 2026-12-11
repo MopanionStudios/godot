@@ -3316,7 +3316,11 @@ void GI::init(SkyRD *p_sky) {
 
 	/* HDDAGI */
 
-	hddagi_shader.packed_occlusion = RD::get_singleton()->texture_can_share_format(RD::DATA_FORMAT_R16_UINT, RD::DATA_FORMAT_R4G4B4A4_UNORM_PACK16);
+	// Occlusion is written as R16_UINT and sampled as R4G4B4A4_UNORM_PACK16, which not every device can sample (it's
+	// optional in Vulkan): sampled anyway, it reads as zero, and the probes are fully occluded. RGBA8 otherwise.
+	hddagi_shader.packed_occlusion = RD::get_singleton()->texture_can_share_format(RD::DATA_FORMAT_R16_UINT, RD::DATA_FORMAT_R4G4B4A4_UNORM_PACK16) &&
+			RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R4G4B4A4_UNORM_PACK16, RD::TEXTURE_USAGE_SAMPLING_BIT) &&
+			RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16_UINT, RD::TEXTURE_USAGE_STORAGE_BIT);
 
 	{
 		Vector<String> preprocess_modes;
