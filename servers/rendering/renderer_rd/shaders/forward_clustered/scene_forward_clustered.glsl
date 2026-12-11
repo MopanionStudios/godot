@@ -3155,11 +3155,19 @@ vec3 meshlet_debug_hash_color(uint p_value) {
 // The color of a fragment in a meshlet debug view (sRGB).
 vec3 meshlet_debug_color(uint p_view) {
 	bool meshlet = draw_call.meshlet_chunks != 0u;
-	// Meshlet draws tell their draws apart with the instance index (see meshlet_cull.glsl).
+	bool instance_culled = !meshlet && draw_call.meshlet_phase_stride != 0u;
+	// Meshlet draws tell their draws apart with the instance index (see meshlet_cull.glsl), instance culled draws list
+	// their instances (see instance_cull.glsl).
 	uint draw_instance = draw_instance_interp;
 	uint multimesh_instance = 0u;
 	if (sc_multimesh()) {
-		multimesh_instance = 1u + (meshlet ? (draw_instance % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks : draw_instance);
+		if (meshlet) {
+			multimesh_instance = 1u + (draw_instance % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks;
+		} else if (instance_culled) {
+			multimesh_instance = 1u + instance_remap.data[draw_call.meshlet_command_base + draw_instance];
+		} else {
+			multimesh_instance = 1u + draw_instance;
+		}
 	}
 	uint instance_key = meshlet_debug_hash(instance_index_interp ^ meshlet_debug_hash(multimesh_instance));
 
@@ -3173,13 +3181,13 @@ vec3 meshlet_debug_color(uint p_view) {
 		return meshlet_debug_hash_color(meshlet_debug_ids.data[triangle] ^ instance_key);
 	} else if (p_view == 2u) {
 		// Triangles.
-		return meshlet_debug_hash_color(instance_key ^ meshlet_debug_hash(draw_instance ^ meshlet_debug_hash(uint(gl_PrimitiveID))));
+		return meshlet_debug_hash_color(instance_key ^ meshlet_debug_hash((meshlet ? draw_instance : 0u) ^ meshlet_debug_hash(uint(gl_PrimitiveID))));
 	} else if (p_view == 3u) {
 		// Instances.
 		return meshlet_debug_hash_color(instance_key);
 	} else if (p_view == 4u) {
-		// Mask: drawn with meshlets or not.
-		return meshlet ? vec3(0.2, 0.85, 0.25) : vec3(0.85, 0.2, 0.15);
+		// Mask: culled with meshlets (green), instance by instance (yellow), or not (red).
+		return meshlet ? vec3(0.2, 0.85, 0.25) : (instance_culled ? vec3(0.95, 0.8, 0.15) : vec3(0.85, 0.2, 0.15));
 	}
 	// LOD: green (full detail), yellow, orange, red, magenta, blue. Darker without meshlets.
 	const vec3 lod_colors[6] = vec3[](vec3(0.2, 0.85, 0.25), vec3(0.9, 0.9, 0.2), vec3(1.0, 0.55, 0.1), vec3(0.95, 0.2, 0.15), vec3(0.85, 0.25, 0.85), vec3(0.25, 0.4, 1.0));

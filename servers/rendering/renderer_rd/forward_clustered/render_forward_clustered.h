@@ -42,6 +42,7 @@
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/deferred_tiles.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/meshlet_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/meshlet_hzb.glsl.gen.h"
@@ -296,6 +297,31 @@ private:
 		uint32_t command_base = 0;
 		uint32_t chunks = 0; // Per instance.
 		uint32_t instances = 0;
+		// Instance culling (a multimesh whose mesh is too small for meshlets): its draws are the early and late
+		// instanced draws at command_base in the instance command buffer, and its visible instances are listed from
+		// remap_base in the instance remap buffer (see instance_cull.glsl).
+		bool instance_culled = false;
+		uint32_t remap_base = 0;
+	};
+
+	// Must match Job in instance_cull.glsl.
+	struct InstanceCullJob {
+		float sphere[4]; // Mesh space bounds, grown by the extra cull margin.
+		uint32_t instance_index;
+		uint32_t instance_count;
+		uint32_t command;
+		uint32_t remap_offset;
+		uint32_t pending_offset; // In bits.
+		uint32_t pad[3];
+	};
+
+	// The culling of one multimesh's instances (its transforms are in its own buffer).
+	struct InstanceCullDispatch {
+		uint32_t job = 0;
+		uint32_t instance_count = 0;
+		RID multimesh_buffer;
+		uint32_t multimesh_stride = 0; // In vec4.
+		uint32_t multimesh_offset = 0; // In instances.
 	};
 
 	// Must match Job in meshlet_cull.glsl.
@@ -358,6 +384,12 @@ private:
 		MESHLET_STATE_OCCLUDED_EARLY,
 		MESHLET_STATE_OCCLUDED_LATE,
 		MESHLET_STATE_OVERFLOW,
+		// Instance culling (see instance_cull.glsl).
+		MESHLET_STATE_INSTANCES_VISIBLE_EARLY,
+		MESHLET_STATE_INSTANCES_VISIBLE_LATE,
+		MESHLET_STATE_INSTANCES_CULLED_FRUSTUM,
+		MESHLET_STATE_INSTANCES_OCCLUDED_EARLY,
+		MESHLET_STATE_INSTANCES_OCCLUDED_LATE,
 		MESHLET_STATE_MAX,
 	};
 
@@ -374,7 +406,7 @@ private:
 
 		MeshletHzbShaderRD hzb_shader;
 		RID hzb_shader_version;
-		RID hzb_pipelines[2]; // From depth, downsample.
+		RID hzb_pipelines[3]; // From depth, downsample, from multisampled depth.
 
 		RID job_buffer;
 		uint32_t job_capacity = 0;
@@ -391,6 +423,20 @@ private:
 		RID debug_id_buffer; // The meshlet of every triangle of index_buffer, for the meshlet debug view.
 		uint32_t debug_id_capacity = 0; // In triangles.
 
+		// Instance culling.
+		bool instance_culling_enabled = true;
+		InstanceCullShaderRD instance_shader;
+		RID instance_shader_version;
+		RID instance_pipelines[2]; // Early, late.
+		RID instance_job_buffer;
+		uint32_t instance_job_capacity = 0;
+		RID instance_command_buffer;
+		uint32_t instance_command_capacity = 0;
+		RID instance_remap_buffer;
+		uint32_t instance_remap_capacity = 0;
+		RID instance_pending_buffer;
+		uint32_t instance_pending_capacity = 0; // In words.
+
 		// Filled when filling the instance data of the main view.
 		bool collecting = false;
 		bool reverse_cull = false;
@@ -398,6 +444,13 @@ private:
 		LocalVector<MeshletDispatch> dispatches;
 		uint32_t command_count = 0;
 		uint64_t index_count = 0; // Worst case.
+		LocalVector<InstanceCullJob> instance_jobs;
+		LocalVector<InstanceCullDispatch> instance_dispatches;
+		LocalVector<uint32_t> instance_commands; // Two draws per job: early, late.
+		uint32_t instance_remap_count = 0;
+		uint32_t instance_pending_bits = 0;
+		// The group of each multimesh surface in the opaque list, shared by the motion list (see _setup_meshlet_groups()).
+		HashMap<const GeometryInstanceSurfaceDataCache *, uint32_t> multimesh_groups;
 
 		// State of the current frame.
 		bool active = false;
@@ -407,6 +460,7 @@ private:
 	bool _is_meshlet_debug_draw() const;
 	void _add_meshlet_debug_uniforms(LocalVector<RD::Uniform> &r_uniforms) const;
 	bool _is_surface_meshlet_eligible(const GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_lod, bool p_depth_pass_shared, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, uint32_t &r_flags, float &r_margin) const;
+	bool _is_surface_instance_cull_eligible(const GeometryInstanceSurfaceDataCache *p_surface, float &r_margin) const;
 	void _setup_meshlet_groups(RenderListType p_render_list, uint32_t p_element_count);
 	void _meshlet_cull(const RenderDataRD *p_render_data, bool p_late);
 	void _meshlet_build_hzb(const RenderDataRD *p_render_data);

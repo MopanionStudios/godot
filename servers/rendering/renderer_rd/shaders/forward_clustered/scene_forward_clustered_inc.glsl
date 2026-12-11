@@ -193,7 +193,9 @@ layout(constant_id = 2) const bool sc_emulate_point_size = false;
 #define VERTEX_INDEX gl_VertexIndex
 // Meshlet draws use the first instance to tell their draws apart (see meshlet_cull.glsl):
 // every instance has meshlet_chunks draws in each culling phase.
-#define INSTANCE_INDEX (draw_call.meshlet_chunks != 0u ? int((uint(gl_InstanceIndex) % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks) : gl_InstanceIndex)
+// Instance culled draws (no chunks, a phase stride) read their instances from the list the culling pass made, from
+// meshlet_command_base (see instance_cull.glsl).
+#define INSTANCE_INDEX (draw_call.meshlet_chunks != 0u ? int((uint(gl_InstanceIndex) % draw_call.meshlet_phase_stride) / draw_call.meshlet_chunks) : (draw_call.meshlet_phase_stride != 0u ? int(instance_remap.data[draw_call.meshlet_command_base + uint(gl_InstanceIndex)]) : gl_InstanceIndex))
 
 #endif
 
@@ -574,6 +576,13 @@ layout(set = 1, binding = 45, std430) restrict readonly buffer MeshletDebugIDs {
 	uint data[];
 }
 meshlet_debug_ids;
+
+/* Instance culling: the visible instances of instance culled multimeshes (see instance_cull.glsl). */
+
+layout(set = 1, binding = 46, std430) restrict readonly buffer InstanceRemap {
+	uint data[];
+}
+instance_remap;
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
 	float roughness = p_normal_roughness.w;
