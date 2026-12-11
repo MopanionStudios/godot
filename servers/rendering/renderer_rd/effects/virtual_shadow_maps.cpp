@@ -48,14 +48,13 @@ void VSMState::free_data() {
 	if (owner) {
 		owner->_release_all(this);
 	}
-	RID *rids[] = { &params_buffer, &page_table_buffer, &request_buffer, &clear_buffer };
+	RID *rids[] = { &params_buffer, &page_table_buffer, &request_buffer };
 	for (RID *rid : rids) {
 		if (rid->is_valid()) {
 			RD::get_singleton()->free_rid(*rid);
 			*rid = RID();
 		}
 	}
-	clear_buffer_size = 0;
 	has_space = false;
 	has_requests = false;
 	requests_generation = UINT32_MAX;
@@ -75,7 +74,7 @@ VirtualShadowMaps::VirtualShadowMaps() {
 
 	Vector<String> modes;
 	modes.push_back("\n#define MODE_MARK\n");
-	modes.push_back("\n#define MODE_CLEAR\n");
+	modes.push_back("\n#define MODE_COPY\n");
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	for (int i = 0; i < MODE_MAX; i++) {
@@ -101,6 +100,12 @@ VirtualShadowMaps::~VirtualShadowMaps() {
 	}
 	if (pool.is_valid()) {
 		RD::get_singleton()->free_rid(pool);
+	}
+	if (depth_texture.is_valid()) {
+		RD::get_singleton()->free_rid(depth_texture); // Frees its framebuffer.
+	}
+	if (depth_sampler.is_valid()) {
+		RD::get_singleton()->free_rid(depth_sampler);
 	}
 	RD::get_singleton()->free_rid(default_params_buffer);
 	RD::get_singleton()->free_rid(default_page_table_buffer);
@@ -629,7 +634,6 @@ int VirtualShadowMaps::setup(const RendererSceneRender::VSMSetup &p_setup, Rende
 
 	// One view per level and layer, over the pages rendered in it.
 	s->views.clear();
-	s->clear_pages.clear();
 	Rect2i level_rect[2][MAX_LEVELS];
 	bool level_used[2][MAX_LEVELS] = {};
 	for (int layer = 0; layer < 2; layer++) {
@@ -639,7 +643,6 @@ int VirtualShadowMaps::setup(const RendererSceneRender::VSMSetup &p_setup, Rende
 			const Rect2i r(slot.page, Vector2i(1, 1));
 			level_rect[layer][level] = level_used[layer][level] ? level_rect[layer][level].merge(r) : r;
 			level_used[layer][level] = true;
-			s->clear_pages.push_back(layer ? slot.dyn_phys : slot.phys);
 		}
 	}
 
@@ -739,6 +742,8 @@ int VirtualShadowMaps::setup(const RendererSceneRender::VSMSetup &p_setup, Rende
 			view.pages = r;
 			view.transform = v.transform;
 			view.projection = v.projection;
+			view.top = cam_height + up_range;
+			view.range = up_range + down_range;
 			s->views.push_back(view);
 			view_count++;
 		}
@@ -793,40 +798,61 @@ RID VirtualShadowMaps::get_page_table_buffer() const {
 	return current.is_valid() && current->page_table_buffer.is_valid() ? current->page_table_buffer : default_page_table_buffer;
 }
 
-void VirtualShadowMaps::clear_pages() {
-	if (current.is_null() || current->clear_pages.is_empty()) {
+RID VirtualShadowMaps::get_render_framebuffer(const Size2i &p_size) {
+	if (depth_texture.is_null() || p_size.x > depth_size.x || p_size.y > depth_size.y) {
+		if (depth_texture.is_valid()) {
+			RD::get_singleton()->free_rid(depth_texture); // Frees its framebuffer.
+		}
+		depth_size = depth_size.max(p_size);
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_D32_SFLOAT;
+		tf.width = depth_size.x;
+		tf.height = depth_size.y;
+		tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		depth_texture = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		RD::get_singleton()->set_resource_name(depth_texture, "VSM render depth");
+		depth_framebuffer = RD::get_singleton()->framebuffer_create({ depth_texture });
+	}
+	return depth_framebuffer;
+}
+
+void VirtualShadowMaps::resolve_view(int p_view) {
+	const VSMState::View *view = get_view(p_view);
+	if (view == nullptr || depth_texture.is_null()) {
 		return;
 	}
 	VSMState *s = current.ptr();
-	const uint32_t count = s->clear_pages.size();
-	if (s->clear_buffer_size < count) {
-		if (s->clear_buffer.is_valid()) {
-			RD::get_singleton()->free_rid(s->clear_buffer);
-		}
-		s->clear_buffer_size = MAX(count, 256u);
-		s->clear_buffer = RD::get_singleton()->storage_buffer_create(s->clear_buffer_size * sizeof(uint32_t));
-		RD::get_singleton()->set_resource_name(s->clear_buffer, "VSM pages to clear");
+	if (depth_sampler.is_null()) {
+		RD::SamplerState ss;
+		depth_sampler = RD::get_singleton()->sampler_create(ss);
 	}
-	RD::get_singleton()->buffer_update(s->clear_buffer, 0, count * sizeof(uint32_t), s->clear_pages.ptr());
 
-	RID shader_rd = shader.version_get_shader(shader_version, MODE_CLEAR);
-	RD::Uniform u_pool(RD::UNIFORM_TYPE_IMAGE, 0, pool);
-	RD::Uniform u_pages(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, s->clear_buffer);
-	RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd, 0, u_pool, u_pages);
+	RID shader_rd = shader.version_get_shader(shader_version, MODE_COPY);
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ depth_sampler, depth_texture }));
+	RD::Uniform u_pool(RD::UNIFORM_TYPE_IMAGE, 1, pool);
+	RD::Uniform u_table(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, s->page_table_buffer);
+	RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, s->params_buffer);
+	RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd, 0, u_depth, u_pool, u_table, u_params);
 
-	ClearPushConstant pc = {};
-	pc.pool_width = pool_width;
-	pc.count = count;
+	const Size2i size = view->pages.size * PAGE_SIZE;
+	CopyPushConstant pc = {};
+	pc.page[0] = view->pages.position.x;
+	pc.page[1] = view->pages.position.y;
+	pc.size[0] = size.x;
+	pc.size[1] = size.y;
+	pc.level = view->level;
+	pc.layer_offset = view->dynamic ? SLOT_COUNT : 0;
+	pc.top = view->top;
+	pc.range = view->range;
 
-	RD::get_singleton()->draw_command_begin_label("VSM Clear Pages");
+	RD::get_singleton()->draw_command_begin_label("VSM Copy Pages");
 	RD::ComputeListID list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(list, pipelines[MODE_CLEAR]);
+	RD::get_singleton()->compute_list_bind_compute_pipeline(list, pipelines[MODE_COPY]);
 	RD::get_singleton()->compute_list_bind_uniform_set(list, uniform_set, 0);
-	RD::get_singleton()->compute_list_set_push_constant(list, &pc, sizeof(ClearPushConstant));
-	RD::get_singleton()->compute_list_dispatch(list, PAGE_SIZE / 8, PAGE_SIZE / 8, count);
+	RD::get_singleton()->compute_list_set_push_constant(list, &pc, sizeof(CopyPushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(list, size.x, size.y, 1);
 	RD::get_singleton()->compute_list_end();
 	RD::get_singleton()->draw_command_end_label();
-	s->clear_pages.clear(); // Once per setup.
 }
 
 void VirtualShadowMaps::_requests_received(const Vector<uint8_t> &p_data, Object *p_state, uint32_t p_generation, uint64_t p_frame) {

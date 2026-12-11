@@ -66,6 +66,9 @@ public:
 		Rect2i pages;
 		Transform3D transform;
 		Projection projection;
+		// Height (toward the light, from the anchor) of the near plane, and the depth range.
+		float top = 0.0;
+		float range = 0.0;
 	};
 
 	VirtualShadowMaps *owner = nullptr;
@@ -100,9 +103,8 @@ public:
 
 	uint64_t last_setup_frame = UINT64_MAX;
 
-	// This frame: the views to render, the pages to clear before, and statistics.
+	// This frame: the views to render, and statistics.
 	LocalVector<View> views;
-	LocalVector<uint32_t> clear_pages;
 	uint32_t stats_resident = 0;
 	uint32_t stats_rendered = 0;
 	uint32_t stats_dynamic = 0;
@@ -112,8 +114,6 @@ public:
 	RID params_buffer;
 	RID page_table_buffer;
 	RID request_buffer;
-	RID clear_buffer;
-	uint32_t clear_buffer_size = 0;
 	LocalVector<uint32_t> page_table;
 
 	virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
@@ -153,15 +153,18 @@ private:
 		float pad;
 	};
 
-	struct ClearPushConstant {
-		uint32_t pool_width;
-		uint32_t count;
-		uint32_t pad[2];
+	struct CopyPushConstant {
+		int32_t page[2]; // First page of the view (absolute coordinates in its level).
+		int32_t size[2]; // In texels.
+		int32_t level;
+		uint32_t layer_offset; // Of the layer's half of the page table.
+		float top;
+		float range;
 	};
 
 	enum {
 		MODE_MARK,
-		MODE_CLEAR,
+		MODE_COPY,
 		MODE_MAX
 	};
 
@@ -173,6 +176,12 @@ private:
 	RID pool;
 	int pool_width = 0; // In pages.
 	int pool_height = 0;
+
+	// The depth buffer the views are rendered to (one after the other), grown as needed.
+	RID depth_texture;
+	RID depth_framebuffer;
+	Size2i depth_size;
+	RID depth_sampler;
 	struct Owner {
 		VSMState *state = nullptr;
 		uint32_t slot = 0;
@@ -233,8 +242,10 @@ public:
 	// The views of the current state (index: RenderShadowData::pass - VSM_PASS_BASE).
 	const VSMState::View *get_view(int p_view) const;
 
-	// Clears the pages rendered this frame; call before rendering the views.
-	void clear_pages();
+	// A framebuffer with a depth buffer at least this big, to render a view to (at the top left).
+	RID get_render_framebuffer(const Size2i &p_size);
+	// Copies the pages of a view from the depth buffer it was just rendered to (see get_render_framebuffer()).
+	void resolve_view(int p_view);
 	// Marks the pages the depth buffer needs and reads them back (call after the depth pre-pass).
 	void mark(const Ref<RenderSceneBuffersRD> &p_render_buffers, const Transform3D &p_cam_transform, const Projection &p_gpu_projection);
 

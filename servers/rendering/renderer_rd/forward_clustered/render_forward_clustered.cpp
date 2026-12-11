@@ -464,7 +464,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	uint32_t pipeline_hash = 0;
 	uint32_t prev_pipeline_hash = 0;
 
-	bool shadow_pass = (p_pass_mode == PASS_MODE_SHADOW) || (p_pass_mode == PASS_MODE_SHADOW_DP) || (p_pass_mode == PASS_MODE_SHADOW_VSM);
+	bool shadow_pass = (p_pass_mode == PASS_MODE_SHADOW) || (p_pass_mode == PASS_MODE_SHADOW_DP);
 
 	SceneState::PushConstant push_constant;
 
@@ -552,7 +552,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		if constexpr (p_pass_mode == PASS_MODE_DEPTH_MATERIAL || p_pass_mode == PASS_MODE_SDF) {
 			cull_variant = SceneShaderForwardClustered::ShaderData::CULL_VARIANT_DOUBLE_SIDED;
 		} else {
-			if constexpr (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP || p_pass_mode == PASS_MODE_SHADOW_VSM) {
+			if constexpr (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP) {
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) {
 					cull_variant = SceneShaderForwardClustered::ShaderData::CULL_VARIANT_DOUBLE_SIDED;
 				}
@@ -618,9 +618,6 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			case PASS_MODE_DEPTH: {
 				pipeline_key.version = p_params->view_count > 1 ? SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_MULTIVIEW : SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS;
 			} break;
-			case PASS_MODE_SHADOW_VSM: {
-				pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_VSM;
-			} break;
 			case PASS_MODE_SHADOW_DP: {
 				ERR_FAIL_COND_MSG(p_params->view_count > 1, "Multiview not supported for shadow DP pass");
 				pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_DP;
@@ -666,9 +663,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		RID vertex_array_rd;
 		RID index_array_rd;
 		RID pipeline_rd;
-		// Deferred texturing and virtual shadow map pages have no ubershader fallback, their pipelines are compiled
-		// when first needed.
-		constexpr bool wait_for_pipeline = p_pass_mode == PASS_MODE_DEFERRED_VISIBILITY || p_pass_mode == PASS_MODE_SHADOW_VSM;
+		// Deferred texturing has no ubershader fallback, its pipelines are compiled when first needed.
+		constexpr bool wait_for_pipeline = p_pass_mode == PASS_MODE_DEFERRED_VISIBILITY;
 		const uint32_t ubershader_iterations = wait_for_pipeline ? 1 : 2;
 		bool pipeline_valid = false;
 		while (pipeline_key.ubershader < ubershader_iterations) {
@@ -856,9 +852,6 @@ void RenderForwardClustered::_render_list(RenderingDevice::DrawListID p_draw_lis
 		} break;
 		case PASS_MODE_SHADOW_DP: {
 			_render_list_template<PASS_MODE_SHADOW_DP>(p_draw_list, p_framebuffer_Format, p_params, p_from_element, p_to_element);
-		} break;
-		case PASS_MODE_SHADOW_VSM: {
-			_render_list_template<PASS_MODE_SHADOW_VSM>(p_draw_list, p_framebuffer_Format, p_params, p_from_element, p_to_element);
 		} break;
 		case PASS_MODE_DEPTH: {
 			_render_list_template<PASS_MODE_DEPTH>(p_draw_list, p_framebuffer_Format, p_params, p_from_element, p_to_element);
@@ -1550,7 +1543,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL) && !force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
 					scene_state.used_opaque_stencil = true;
 				}
-			} else if (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP || p_pass_mode == PASS_MODE_SHADOW_VSM) {
+			} else if (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP) {
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {
 					rl->add_element(surf);
 				}
@@ -2006,13 +1999,9 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		RENDER_TIMESTAMP("Render GI");
 	}
 
-	// Virtual shadow maps: mark the pages this depth buffer needs (read back for the next frames), and clear the
-	// pages rendered this frame.
-	if (vsm) {
-		if (rb.is_valid() && p_depth_pre_pass_completed && !p_render_data->reflection_probe.is_valid()) {
-			vsm->mark(rb, p_render_data->scene_data->cam_transform, p_render_data->scene_data->get_cam_projection());
-		}
-		vsm->clear_pages();
+	// Virtual shadow maps: mark the pages this depth buffer needs (read back for the next frames).
+	if (vsm && rb.is_valid() && p_depth_pre_pass_completed && !p_render_data->reflection_probe.is_valid()) {
+		vsm->mark(rb, p_render_data->scene_data->cam_transform, p_render_data->scene_data->get_cam_projection());
 	}
 
 	//prepare shadow rendering
@@ -3993,16 +3982,6 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 	}
 }
 
-RID RenderForwardClustered::_get_vsm_framebuffer(const Size2i &p_size) {
-	RID *fb = vsm_framebuffers.getptr(p_size);
-	if (fb && RD::get_singleton()->framebuffer_is_valid(*fb)) {
-		return *fb;
-	}
-	RID new_fb = RD::get_singleton()->framebuffer_create_empty(p_size);
-	vsm_framebuffers[p_size] = new_fb;
-	return new_fb;
-}
-
 void RenderForwardClustered::_render_vsm_view(RID p_light, int p_view, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform) {
 	const RendererRD::VSMState::View *view = vsm ? vsm->get_view(p_view) : nullptr;
 	if (view == nullptr) {
@@ -4012,9 +3991,9 @@ void RenderForwardClustered::_render_vsm_view(RID p_light, int p_view, const Pag
 	RID base = light_storage->light_instance_get_base_light(p_light);
 	const bool reverse_cull_face = light_storage->light_get_reverse_cull_face_mode(base);
 	const Size2i size = view->pages.size * RendererRD::VirtualShadowMaps::PAGE_SIZE;
-	RID fb = _get_vsm_framebuffer(size);
-	// Like the cascades (flipped Y, pancaked casters); the fragment shader writes each fragment to the page under it.
-	_render_shadow_append(fb, p_instances, view->projection, view->transform, view->projection.get_z_far(), 0, 0, reverse_cull_face, false, false, true, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2i(), true, false, false, false, p_render_info, p_viewport_size, p_main_cam_transform, view->level, view->dynamic);
+	// Like a cascade (flipped Y, pancaked casters), into a depth buffer the pages are then copied from (see
+	// _render_shadow_end()).
+	_render_shadow_append(vsm->get_render_framebuffer(size), p_instances, view->projection, view->transform, view->projection.get_z_far(), 0, 0, reverse_cull_face, false, false, true, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2i(Point2i(), size), true, true, false, false, p_render_info, p_viewport_size, p_main_cam_transform, p_view);
 }
 
 bool RenderForwardClustered::vsm_is_supported() const {
@@ -4025,11 +4004,7 @@ int RenderForwardClustered::vsm_setup(const VSMSetup &p_setup, VSMView *r_views)
 	if (vsm == nullptr) {
 		return -1;
 	}
-	const int views = vsm->setup(p_setup, r_views);
-	if (views >= 0 && !scene_shader.is_vsm_shader_group_enabled()) {
-		scene_shader.enable_vsm_shader_group();
-	}
-	return views;
+	return vsm->setup(p_setup, r_views);
 }
 
 void RenderForwardClustered::vsm_add_dynamic_bounds(RID p_light_instance, const Ref<RenderSceneBuffers> &p_render_buffers, const AABB *p_bounds, uint32_t p_count, const AABB *p_layer_changes, uint32_t p_layer_change_count) {
@@ -4261,7 +4236,7 @@ void RenderForwardClustered::_render_shadow_begin() {
 	// because _fill_instance_data will do that if it detects p_offset == 0u.
 }
 
-void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, int p_vsm_level, bool p_vsm_dynamic) {
+void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, int p_vsm_view) {
 	SceneState::ShadowPass shadow_pass;
 
 	RenderSceneDataRD scene_data;
@@ -4278,7 +4253,6 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	scene_data.time_step = time_step;
 	scene_data.main_cam_transform = p_main_cam_transform;
 	scene_data.shadow_pass = true;
-	scene_data.vsm_view = p_vsm_level >= 0 ? ((1u << 31) | (p_vsm_dynamic ? (1u << 30) : 0u) | uint32_t(p_vsm_level)) : 0u;
 
 	RenderDataRD render_data;
 	render_data.scene_data = &scene_data;
@@ -4300,7 +4274,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 		scene_data.screen_mesh_lod_threshold = p_screen_mesh_lod_threshold;
 	}
 
-	PassMode pass_mode = p_vsm_level >= 0 ? PASS_MODE_SHADOW_VSM : (p_use_dp ? PASS_MODE_SHADOW_DP : PASS_MODE_SHADOW);
+	PassMode pass_mode = p_use_dp ? PASS_MODE_SHADOW_DP : PASS_MODE_SHADOW;
 
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
@@ -4329,7 +4303,8 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 		shadow_pass.lod_distance_multiplier = scene_data.lod_distance_multiplier;
 
 		shadow_pass.framebuffer = p_framebuffer;
-		shadow_pass.clear_depth = (p_begin || p_clear_region) && p_vsm_level < 0; // Virtual shadow map pages have no depth.
+		shadow_pass.clear_depth = p_begin || p_clear_region;
+		shadow_pass.vsm_view = p_vsm_view;
 		shadow_pass.rect = p_rect;
 
 		shadow_pass.uniform_buffer_index = uniform_buffer_index;
@@ -4360,6 +4335,11 @@ void RenderForwardClustered::_render_shadow_end() {
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+		if (shadow_pass.vsm_view >= 0) {
+			// The pages of a virtual shadow map view, from the depth buffer it was just rendered to (the next view
+			// renders to the same one).
+			vsm->resolve_view(shadow_pass.vsm_view);
+		}
 	}
 
 	RD::get_singleton()->draw_command_end_label();
@@ -6876,12 +6856,6 @@ RenderForwardClustered::RenderForwardClustered() {
 RenderForwardClustered::~RenderForwardClustered() {
 	_meshlet_free();
 
-	for (const KeyValue<Size2i, RID> &E : vsm_framebuffers) {
-		if (RD::get_singleton()->framebuffer_is_valid(E.value)) {
-			RD::get_singleton()->free_rid(E.value);
-		}
-	}
-	vsm_framebuffers.clear();
 	if (vsm) {
 		memdelete(vsm);
 		vsm = nullptr;

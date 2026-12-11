@@ -7,15 +7,16 @@
 // Virtual shadow maps (see virtual_shadow_maps_inc.glsl and RendererRD::VirtualShadowMaps):
 //  MODE_MARK: for each pixel of the depth buffer, marks the page its shadow is read from (and the ones its filter
 //             reaches into, and a coarser one to fall back on) in a bit mask that is read back on the CPU.
-//  MODE_CLEAR: clears the physical pages that are rendered this frame.
+//  MODE_COPY: copies the pages rendered this frame in a view from the depth buffer it was rendered to, as the height
+//             (toward the light) of the caster nearest to the light.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "../virtual_shadow_maps_inc.glsl"
 
 #ifdef MODE_MARK
 
 layout(set = 0, binding = 0) uniform sampler2D depth_texture;
-
-#include "../virtual_shadow_maps_inc.glsl"
 
 layout(set = 0, binding = 1, std140) uniform VSMParamsBlock {
 	VSMParams params;
@@ -37,7 +38,41 @@ layout(push_constant, std430) uniform Params {
 }
 params;
 
+#endif // MODE_MARK
+
+#ifdef MODE_COPY
+
+layout(set = 0, binding = 0) uniform sampler2D depth_texture;
+
+layout(r32ui, set = 0, binding = 1) uniform restrict writeonly uimage2D pool;
+
+layout(set = 0, binding = 2, std430) restrict readonly buffer PageTable {
+	uint data[];
+}
+page_table;
+
+layout(set = 0, binding = 3, std140) uniform VSMParamsBlock {
+	VSMParams params;
+}
+vsm_block;
+
+#define VSM_PARAMS vsm_block.params
+
+layout(push_constant, std430) uniform Params {
+	ivec2 page; // First page of the view (absolute coordinates in its level).
+	ivec2 size; // In texels.
+	int level;
+	uint layer_offset; // Of the layer's half of the page table.
+	float top; // Height of the near plane.
+	float range; // Depth range.
+}
+params;
+
+#endif // MODE_COPY
+
 #include "../virtual_shadow_maps_functions_inc.glsl"
+
+#ifdef MODE_MARK
 
 void mark(int p_level, vec2 p_xy, float p_margin) {
 	if (p_level >= int(VSM_PARAMS.camera.w)) {
@@ -83,31 +118,26 @@ void main() {
 
 #endif // MODE_MARK
 
-#ifdef MODE_CLEAR
-
-layout(r32ui, set = 0, binding = 0) uniform restrict writeonly uimage2D pool;
-
-layout(set = 0, binding = 1, std430) restrict readonly buffer Pages {
-	uint data[];
-}
-pages;
-
-layout(push_constant, std430) uniform Params {
-	uint pool_width; // In pages.
-	uint count;
-	uint pad0;
-	uint pad1;
-}
-params;
+#ifdef MODE_COPY
 
 void main() {
-	uint index = gl_GlobalInvocationID.z;
-	if (index >= params.count) {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(px, params.size))) {
 		return;
 	}
-	uint phys = pages.data[index];
-	ivec2 origin = ivec2(int(phys % params.pool_width), int(phys / params.pool_width)) * 128;
-	imageStore(pool, origin + ivec2(gl_GlobalInvocationID.xy), uvec4(0u));
+	ivec2 texel = params.page * VSM_PAGE_SIZE + px;
+	int slot = vsm_slot(params.level, texel >> VSM_PAGE_SHIFT);
+	if (slot < 0) {
+		return;
+	}
+	uint entry = page_table.data[params.layer_offset + uint(slot)];
+	if ((entry & VSM_PAGE_RENDER) == 0u) {
+		return; // Not rendered this frame.
+	}
+	// Reverse Z, orthogonal: 1 at the near plane, 0 (cleared) at the far one, nothing there.
+	float depth = texelFetch(depth_texture, px, 0).r;
+	uint value = depth > 0.0 ? vsm_encode_height(params.top - (1.0 - depth) * params.range) : 0u;
+	imageStore(pool, vsm_phys_origin(entry & VSM_PAGE_PHYS_MASK) + (texel & ivec2(VSM_PAGE_SIZE - 1)), uvec4(value));
 }
 
-#endif // MODE_CLEAR
+#endif // MODE_COPY

@@ -49,7 +49,6 @@ public:
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
 		SHADER_GROUP_DEFERRED, // Deferred texturing (visibility buffer), compiled on demand.
-		SHADER_GROUP_VSM, // Virtual shadow maps, compiled on demand.
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -78,8 +77,7 @@ public:
 		// The normal and roughness resolve also writes motion vectors when the depth pre-pass does (for HDDAGI screen probes).
 		constexpr static uint16_t SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_MOTION_VECTORS = SHADER_VERSION_DEFERRED_RESOLVE_COLOR + 8;
 		constexpr static uint16_t SHADER_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI_AND_MOTION_VECTORS = SHADER_VERSION_DEFERRED_RESOLVE_COLOR + 9;
-		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_VSM = SHADER_VERSION_DEFERRED_RESOLVE_COLOR + 10;
-		constexpr static uint16_t SHADER_VERSION_MAX = SHADER_VERSION_DEFERRED_RESOLVE_COLOR + 11;
+		constexpr static uint16_t SHADER_VERSION_MAX = SHADER_VERSION_DEFERRED_RESOLVE_COLOR + 10;
 	};
 
 	enum ShaderDeferredColorFlags {
@@ -117,7 +115,6 @@ public:
 		PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS,
 		PIPELINE_VERSION_DEFERRED_RESOLVE_NORMAL_ROUGHNESS_AND_VOXEL_GI,
 		PIPELINE_VERSION_DEFERRED_RESOLVE_COLOR, // Uses color pass flags (separate specular, lightmap and motion vectors).
-		PIPELINE_VERSION_DEPTH_PASS_VSM, // Virtual shadow map pages: no attachments, writes the page pool.
 		PIPELINE_VERSION_MAX
 	};
 
@@ -425,8 +422,6 @@ public:
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	void enable_multiview_shader_group();
 	void enable_advanced_shader_group(bool p_needs_multiview = false);
-	void enable_vsm_shader_group();
-	bool is_vsm_shader_group_enabled() const;
 	void enable_deferred_shader_group();
 	bool is_deferred_shader_group_enabled() const;
 	bool is_multiview_shader_group_enabled() const;
