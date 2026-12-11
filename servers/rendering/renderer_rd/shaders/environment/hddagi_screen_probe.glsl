@@ -180,6 +180,8 @@ layout(set = 0, binding = 17) uniform texture2D specular_previous_depth_buffer;
 layout(set = 0, binding = 12) uniform texture2D directional_previous_radiance_input;
 layout(rgba32ui, set = 0, binding = 13) uniform restrict readonly uimage2D directional_previous_surface_input;
 layout(r8ui, set = 0, binding = 14) uniform restrict readonly uimage2D directional_previous_history_age_input;
+// The depth buffer, to skip the voxels near the receiver where the screen shows the ray is unoccluded.
+layout(set = 0, binding = 30) uniform texture2D directional_depth_buffer;
 layout(r8ui, set = 0, binding = 15) uniform restrict writeonly uimage2D directional_history_age_output;
 #ifdef MODE_ADAPTIVE
 layout(rg32ui, set = 0, binding = 16) uniform restrict readonly uimage2D directional_previous_adaptive_tile_data_input;

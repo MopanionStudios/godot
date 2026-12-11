@@ -268,6 +268,22 @@ bool load_probe_surface(ivec2 probe_position, out ivec2 r_screen_position, out f
 }
 #endif
 
+#ifdef MODE_DIRECTIONAL_TRACE
+// Whether a point (view space) is visibly in front of the depth buffer, by more than a distance (view units).
+bool directional_ray_in_front_of_depth(vec3 view_position, float tolerance) {
+	vec4 clip = scene_data.projection[params.view_index] * vec4(view_position, 1.0);
+	if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(greaterThanEqual(abs(clip.xy), vec2(clip.w)))) {
+		return false;
+	}
+	ivec2 depth_size = textureSize(sampler2D(directional_depth_buffer, linear_sampler), 0);
+	ivec2 pixel = clamp(ivec2((clip.xy / clip.w * 0.5 + 0.5) * vec2(depth_size)), ivec2(0), depth_size - 1);
+	float depth = texelFetch(sampler2D(directional_depth_buffer, linear_sampler), pixel, 0).r;
+	float ray_depth = clip.z / clip.w;
+	float depth_per_meter = abs(scene_data.projection[params.view_index][2][2] - ray_depth * scene_data.projection[params.view_index][2][3]) / clip.w;
+	return ray_depth > depth + depth_per_meter * tolerance;
+}
+#endif
+
 #ifdef MODE_SPECULAR_TRACE
 bool specular_ray_in_front_of_depth(vec3 view_position, float tolerance) {
 	vec4 clip = scene_data.projection[params.view_index] * vec4(view_position, 1.0);
@@ -471,6 +487,27 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 	}
 	vec3 ray_bias = hddagi_normal / dominant_normal;
 	start_cell += ray_bias * params.normal_bias;
+#ifdef MODE_DIRECTIONAL_TRACE
+	// Near the receiver, the voxels are conservative (and coarse): they block rays that the screen shows are free,
+	// which darkens contacts and creases. Skip the start of the ray (from the biased origin) while it's visibly in
+	// front of the depth buffer, up to a few cells.
+	if (params.normal_bias >= 0.0 && dot(ray_direction_view, origin_normal) > 0.0) {
+		float cell_size = 1.0 / hddagi.cascades[cascade].to_cell;
+		float cell_length = cell_size / length(trace_direction_world * vec3(1.0, hddagi.y_mult, 1.0)); // View units per cell along the ray.
+		vec3 bias_world = ray_bias * (params.normal_bias * cell_size);
+		bias_world.y /= hddagi.y_mult;
+		vec3 biased_origin_view = origin_view + transpose(camera_basis) * bias_world;
+		float free_cells = 0.0;
+		for (int i = 1; i <= 4; i++) {
+			float cells = float(i) * 0.75;
+			if (!directional_ray_in_front_of_depth(biased_origin_view + ray_direction_view * (cells * cell_length), 0.1 * cell_size)) {
+				break;
+			}
+			free_cells = cells;
+		}
+		start_cell += ray_direction * free_cells;
+	}
+#endif
 #ifdef MODE_SPECULAR_TRACE
 	vec3 rigid_offset = camera_basis * origin_view - params.specular_rigid_bounds.xyz;
 	if (params.specular_rigid_bounds.w > 0.0 && dot(rigid_offset, rigid_offset) <= params.specular_rigid_bounds.w && dot(origin_normal, ray_direction_view) > 0.0) {

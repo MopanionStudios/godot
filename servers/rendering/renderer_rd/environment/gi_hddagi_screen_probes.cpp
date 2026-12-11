@@ -638,6 +638,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 26, directional_lighting_statistics),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 28, receiver_luminance),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 29, receiver_geometry),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 30, depth),
 		};
 		if (adaptive) {
 			directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, previous_adaptive_tiles));
