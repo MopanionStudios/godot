@@ -330,6 +330,14 @@ void GI::hddagi_reset() {
 	hddagi_current_version++;
 }
 
+void GI::hddagi_invalidate(const AABB &p_aabb) {
+	ERR_FAIL_COND(!p_aabb.is_finite());
+	if (hddagi_invalidations.size() >= HDDAGI_MAX_INVALIDATIONS) {
+		hddagi_invalidations.remove_at(0);
+	}
+	hddagi_invalidations.push_back({ ++hddagi_invalidation_serial, p_aabb.abs() });
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // HDDAGI
 
@@ -346,6 +354,7 @@ static RID create_clear_texture(const RD::TextureFormat &p_format, const String 
 void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 &p_planar_world_forward, float p_cascade_forward_offset, uint32_t p_requested_history_size, GI *p_gi) {
 	gi = p_gi;
 	version = gi->hddagi_current_version;
+	invalidation_serial = gi->hddagi_invalidation_serial; // A new HDDAGI voxelizes everything anyway.
 
 	cascade_size.x = cascade_size.z = CASCADE_SIZE;
 
@@ -1656,10 +1665,32 @@ void GI::HDDAGI::clear_rigid_patches(Cascade &r_cascade) {
 }
 
 void GI::HDDAGI::update_rigid_instances(const RendererSceneRender::HDDAGIRigidInstances &p_instances, uint32_t p_visible_layers) {
-	if (p_instances.is_empty() && rigid_instances.is_empty() && !rigid_change_bounds.has_volume() && !previous_rigid_change_bounds.has_volume()) {
+	const bool invalidated = invalidation_serial != gi->hddagi_invalidation_serial;
+	if (!invalidated && p_instances.is_empty() && rigid_instances.is_empty() && !rigid_change_bounds.has_volume() && !previous_rigid_change_bounds.has_volume()) {
 		return;
 	}
 	LocalVector<AABB> changed;
+	if (invalidated) {
+		// Voxelize the invalidated boxes again, like where rigid instances changed (which also updates their probes
+		// quickly). If some were dropped before this saw them, voxelize everything.
+		const LocalVector<GI::HDDAGIInvalidation> &invalidations = gi->hddagi_invalidations;
+		if (invalidations.is_empty() || invalidations[0].serial > invalidation_serial + 1) {
+			for (Cascade &cascade : cascades) {
+				cascade.dirty_regions = Cascade::DIRTY_ALL;
+			}
+		} else {
+			for (const GI::HDDAGIInvalidation &invalidation : invalidations) {
+				if (invalidation.serial > invalidation_serial) {
+					changed.push_back(invalidation.bounds);
+				}
+			}
+		}
+		invalidation_serial = gi->hddagi_invalidation_serial;
+		// The cached voxels of static geometry (used while rigid instances move) may be out of date as well.
+		for (Cascade &cascade : cascades) {
+			clear_rigid_patches(cascade);
+		}
+	}
 	LocalVector<RID> removed;
 	for (const KeyValue<RID, RendererSceneRender::HDDAGIRigidInstance> &entry : rigid_instances) {
 		const auto *current = p_instances.getptr(entry.key);

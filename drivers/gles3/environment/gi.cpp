@@ -146,4 +146,7 @@ uint32_t GI::voxel_gi_get_version(RID p_voxel_gi) const {
 void GI::hddagi_reset() {
 }
 
+void GI::hddagi_invalidate(const AABB &p_aabb) {
+}
+
 #endif // GLES3_ENABLED

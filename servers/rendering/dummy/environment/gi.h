@@ -83,6 +83,7 @@ public:
 	virtual uint32_t voxel_gi_get_version(RID p_voxel_gi) const override { return 0; }
 
 	virtual void hddagi_reset() override {}
+	virtual void hddagi_invalidate(const AABB &p_aabb) override {}
 };
 
 } // namespace RendererDummy

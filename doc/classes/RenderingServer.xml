@@ -1907,6 +1907,14 @@
 				Returns [code]true[/code] if the OS supports a certain [param feature]. Features might be [code]s3tc[/code], [code]rgtc[/code], [code]bptc[/code], [code]etc[/code], [code]etc2[/code], [code]astc[/code], and [code]astc_hdr[/code].
 			</description>
 		</method>
+		<method name="hddagi_invalidate">
+			<return type="void" />
+			<param index="0" name="aabb" type="AABB" />
+			<description>
+				Voxelizes the box [param aabb] (in world space) again for HDDAGI (see [member Environment.dynamic_gi_enabled]), in every viewport that uses it, over the next few frames. Static geometry ([constant GeometryInstance3D.GI_MODE_STATIC]) is only voxelized when it enters the HDDAGI cascades, so call this when its shape changes in a way HDDAGI can't detect: for example, after deforming a terrain's heightmap (such as footprints or trails in snow), or changing a shader parameter or texture that moves vertices. Otherwise, HDDAGI keeps the previous shape, and surfaces that are now below it are lit as if they were inside it (almost black).
+				[b]Note:[/b] Use boxes that are as small as possible: everything in the HDDAGI regions they touch is voxelized again.
+			</description>
+		</method>
 		<method name="instance_attach_object_instance_id">
 			<return type="void" />
 			<param index="0" name="instance" type="RID" />

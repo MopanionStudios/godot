@@ -3249,6 +3249,7 @@
 		</member>
 		<member name="rendering/lights_and_shadows/contact_shadow/max_length" type="float" setter="" getter="" default="1.0">
 			The longest a contact shadow can be, in 3D units: shadows fade out past this length, so they don't stretch far in the distance (where a pixel covers more). [code]0.0[/code] disables the limit. Contact shadows are also limited in pixels by [member rendering/lights_and_shadows/contact_shadow/shadow_length].
+			Geometry that is nearer to the camera than a surface by more than this length doesn't cast contact shadows on it, as it's in front of the surface rather than between it and the light: for example, first person arms or weapons don't shadow the ground far below them (contact shadows are computed from the depth buffer, so they don't know which objects cast shadows).
 			With [constant DirectionalLight3D.SHADOW_VIRTUAL], contact shadows only appear where the virtual shadow map's texels are larger than the pixels.
 		</member>
 		<member name="rendering/lights_and_shadows/contact_shadow/shadow_length" type="int" setter="" getter="" default="1">

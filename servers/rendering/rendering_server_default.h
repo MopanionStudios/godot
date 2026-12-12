@@ -614,6 +614,7 @@ public:
 	FUNC2(voxel_gi_set_use_two_bounces, RID, bool)
 
 	FUNC0(hddagi_reset)
+	FUNC1(hddagi_invalidate, const AABB &)
 
 	/* PARTICLES */
 

@@ -41,6 +41,8 @@ params;
 #define BILINEAR_THRESHOLD 0.02
 
 shared float DepthData[READ_COUNT * WAVE_SIZE];
+// The device depth of every sample, to ignore occluders that are too far in front of the receiver to shadow it.
+shared float OccluderDepth[READ_COUNT * WAVE_SIZE];
 
 // https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare
 float interleaved_gradient_noise(vec2 screen_pos) {
@@ -183,6 +185,7 @@ void main() {
 
 		int idx = (i * WAVE_SIZE) + thread_id;
 		DepthData[idx] = stored_depth;
+		OccluderDepth[idx] = shadowing_depth[i];
 		pixel_pos += group_delta;
 	}
 
@@ -216,31 +219,43 @@ void main() {
 	// Samples are about a pixel apart: past the maximum length (in world units, at the receiver's depth), occluders fade
 	// out, so shadows don't stretch far in the distance.
 	float max_samples = 1e10;
+	// Occluders nearer to the camera than this device depth (reverse-Z: greater) are ignored.
+	float occluder_depth_limit = 2.0;
 	if (params.max_length > 0.0) {
-		float receiver_depth = params.orthogonal > 0.5 ? 1.0 : max(-(params.depth_params.x * sampling_depth[0] + params.depth_params.y) / (params.depth_params.z * sampling_depth[0] + params.depth_params.w), 1e-4);
+		float receiver_linear = -(params.depth_params.x * sampling_depth[0] + params.depth_params.y) / (params.depth_params.z * sampling_depth[0] + params.depth_params.w);
+		float receiver_depth = params.orthogonal > 0.5 ? 1.0 : max(receiver_linear, 1e-4);
 		max_samples = params.max_length / (params.pixel_world_scale * receiver_depth);
+		// What shadows the receiver is on the ray toward the light, at most max_length away, so its view depth is at
+		// most max_length nearer. Anything nearer is in front of the ray, not on it: ignore it, as it would otherwise
+		// shadow far surfaces when the depth test lets it through, such as first person arms in front of the camera.
+		float nearest_linear = receiver_linear - params.max_length * 1.25;
+		if (nearest_linear > 0.0 || params.orthogonal > 0.5) {
+			occluder_depth_limit = -(params.depth_params.y + nearest_linear * params.depth_params.w) / (nearest_linear * params.depth_params.z + params.depth_params.x);
+		}
 	}
 	float fade_start = max_samples * 0.75;
 	float fade_scale = 1.0 / max(max_samples * 0.25, 1.0);
 #define LENGTH_FADE(m_i) clamp((float(m_i + 1) - fade_start) * fade_scale, 0.0, 1.0)
+#define DEPTH_DELTA(m_i) (abs(start_depth - DepthData[sample_index + m_i] * depth_scale) + (OccluderDepth[sample_index + m_i] > occluder_depth_limit ? 1.0 : 0.0))
 
 	for (int i = 0; i < HARD_SHADOW_SAMPLES; i++) {
-		float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
+		float depth_delta = DEPTH_DELTA(i);
 		hard_shadow = min(hard_shadow, depth_delta + LENGTH_FADE(i));
 	}
 
 	// Main averaged samples — accumulated into 4 buckets to soften aliasing
 	for (int i = HARD_SHADOW_SAMPLES; i < SAMPLE_COUNT - FADE_OUT_SAMPLES; i++) {
-		float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
+		float depth_delta = DEPTH_DELTA(i);
 		shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta + LENGTH_FADE(i));
 	}
 
 	// Fade out samples — push distant shadow edge toward lit
 	for (int i = SAMPLE_COUNT - FADE_OUT_SAMPLES; i < SAMPLE_COUNT; i++) {
-		float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
+		float depth_delta = DEPTH_DELTA(i);
 		float fade_out = float(i + 1 - (SAMPLE_COUNT - FADE_OUT_SAMPLES)) / float(FADE_OUT_SAMPLES + 1) * 0.75;
 		shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta + max(fade_out, LENGTH_FADE(i)));
 	}
+#undef DEPTH_DELTA
 #undef LENGTH_FADE
 
 	// Increase base shadow contrast

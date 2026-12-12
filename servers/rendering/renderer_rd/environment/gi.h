@@ -831,6 +831,7 @@ public:
 		HDDAGIRigidCache rigid_cache;
 		AABB rigid_bounds;
 		AABB rigid_change_bounds;
+		uint64_t invalidation_serial = 0; // The last of GI::hddagi_invalidations applied.
 		AABB previous_rigid_change_bounds;
 		uint32_t rigid_cache_age = 0;
 		uint32_t next_rigid_cascade = 1;
@@ -959,12 +960,23 @@ public:
 	float hddagi_solid_cell_ratio = 0.5;
 	uint32_t hddagi_current_version = 0;
 
+	// Boxes where the scene changed in a way HDDAGI can't see (such as a deformed terrain), to voxelize again.
+	// Each HDDAGI consumes those newer than the last it saw (see HDDAGI::invalidation_serial).
+	static constexpr uint32_t HDDAGI_MAX_INVALIDATIONS = 256;
+	struct HDDAGIInvalidation {
+		uint64_t serial = 0;
+		AABB bounds;
+	};
+	LocalVector<HDDAGIInvalidation> hddagi_invalidations;
+	uint64_t hddagi_invalidation_serial = 0;
+
 	/* HDDAGI UPDATE */
 
 	int hddagi_get_lightprobe_octahedron_size() const { return HDDAGI::LIGHTPROBE_OCT_SIZE; }
 	int hddagi_get_occlusion_octahedron_size() const { return HDDAGI::OCCLUSION_OCT_SIZE; }
 
 	virtual void hddagi_reset() override;
+	virtual void hddagi_invalidate(const AABB &p_aabb) override;
 
 	struct HDDAGIData {
 		int32_t grid_size[3];

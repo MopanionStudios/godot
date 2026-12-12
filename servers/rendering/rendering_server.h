@@ -421,6 +421,7 @@ public:
 	virtual void voxel_gi_set_quality(RSE::VoxelGIQuality) = 0;
 
 	virtual void hddagi_reset() = 0;
+	virtual void hddagi_invalidate(const AABB &p_aabb) = 0;
 #ifndef DISABLE_DEPRECATED
 	void sdfgi_reset();
 #endif
