@@ -13,17 +13,28 @@
 //             so nothing that became visible is missing.
 //
 // Reverse Z is used: larger depth is closer.
+//
+// Cluster LOD (JOB_FLAG_CLUSTER_LOD): the meshlets of the job are part of a hierarchy (see MeshletBuilder::ClusterLOD in
+// meshlet_builder.h), only those at the right level are drawn: their own error (that of the group they were made from)
+// is small enough on screen, and the error of the group they belong to (simplified into coarser meshlets) isn't.
 
 #define CHUNK_SIZE 64
 
 layout(local_size_x = CHUNK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
+// Must match MeshletData in mesh_storage.h.
 struct Meshlet {
 	vec4 sphere; // Center and radius, in mesh space.
 	uint cone; // Axis (xyz) and cutoff (w) as snorm8.
 	uint first_index; // In the index pool of the surface.
 	uint index_count;
-	uint pad;
+	uint lod_level;
+	vec4 lod_sphere; // Bounds of the group the meshlet was made from (cluster LOD).
+	vec4 parent_sphere; // Bounds of the group the meshlet belongs to.
+	float lod_error;
+	float parent_error;
+	uint pad0;
+	uint pad1;
 };
 
 layout(set = 0, binding = 0, std430) restrict readonly buffer Meshlets {
@@ -70,6 +81,7 @@ instances;
 #define JOB_FLAG_INDEX_16 (1u << 8)
 #define JOB_FLAG_CONE_CULL (1u << 9)
 #define JOB_FLAG_MULTIMESH (1u << 10)
+#define JOB_FLAG_CLUSTER_LOD (1u << 11)
 
 // Must match MeshletJob in render_forward_clustered.h.
 struct Job {
@@ -81,6 +93,7 @@ struct Job {
 	uint phase_stride;
 	float margin; // Extra cull margin of the instance, for shaders that move vertices.
 	uint multimesh_instance;
+	float lod_bias;
 };
 
 layout(set = 0, binding = 4, std430) restrict readonly buffer Jobs {
@@ -107,6 +120,7 @@ out_indices;
 #define STATE_OCCLUDED_EARLY 5
 #define STATE_OCCLUDED_LATE 6
 #define STATE_OVERFLOW 7
+#define STATE_LOD_SKIPPED 13
 
 layout(set = 0, binding = 7, std430) restrict coherent buffer State {
 	uint data[];
@@ -130,6 +144,11 @@ hzb;
 #define FLAG_STATS (1u << 2)
 #define FLAG_DEBUG_IDS (1u << 3)
 
+// For the meshlet debug view: the meshlet IDs also hold the level of cluster LOD meshlets.
+#define DEBUG_ID_CLUSTER_LOD (1u << 31)
+#define DEBUG_ID_LEVEL_SHIFT 26u
+#define DEBUG_ID_MESHLET_MASK ((1u << DEBUG_ID_LEVEL_SHIFT) - 1u)
+
 layout(set = 0, binding = 10, std140) uniform Params {
 	mat4 view_projection; // World to clip space of this frame.
 	mat4 occlusion_view_projection; // World to clip space the depth pyramid was rendered with.
@@ -141,7 +160,7 @@ layout(set = 0, binding = 10, std140) uniform Params {
 	uint hzb_level_count;
 	uint flags;
 	uint index_capacity;
-	uint pad0;
+	float lod_error_scale; // The largest error drawn at a distance of 1 (anywhere, orthogonal).
 	uint pad1;
 	uint pad2;
 }
@@ -173,6 +192,15 @@ shared uint s_count[CHUNK_SIZE];
 shared uint s_base;
 shared uint s_total;
 shared uint s_pending[2];
+
+// From mesh space to world space: through the transform of the multimesh instance (rows), if any, and of the instance.
+vec3 to_world(vec3 p_point, bool p_multimesh, vec4 p_row0, vec4 p_row1, vec4 p_row2, mat3x4 p_xform) {
+	vec4 p = vec4(p_point, 1.0);
+	if (p_multimesh) {
+		p = vec4(dot(p_row0, p), dot(p_row1, p), dot(p_row2, p), 1.0);
+	}
+	return vec3(dot(p_xform[0], p), dot(p_xform[1], p), dot(p_xform[2], p));
+}
 
 uint read_index(uint p_position, bool p_index_16) {
 	if (p_index_16) {
@@ -243,56 +271,82 @@ void main() {
 	uint index_count = 0u;
 	uint first_index = 0u;
 
+	bool lod_selected = true;
 	if (t < count) {
 		Meshlet meshlet = meshlets.data[job.meshlet_offset + t];
 		first_index = meshlet.first_index;
 		index_count = meshlet.index_count;
 
-		// The bounds in the space of the instance (after the multimesh instance transform, if any), grown by the extra
-		// cull margin of the instance.
-		vec3 local_center = meshlet.sphere.xyz;
-		float local_radius = meshlet.sphere.w;
+		// From mesh space to the space of the instance (through the multimesh instance transform, if any) and to world
+		// space. Spheres are scaled by the largest scale of each.
 		vec4 cone = unpackSnorm4x8(meshlet.cone);
 		bool cone_valid = (job.count_and_flags & JOB_FLAG_CONE_CULL) != 0u && cone.w < 1.0;
-		if ((job.count_and_flags & JOB_FLAG_MULTIMESH) != 0u) {
+		bool is_multimesh = (job.count_and_flags & JOB_FLAG_MULTIMESH) != 0u;
+		vec4 row0 = vec4(1.0, 0.0, 0.0, 0.0);
+		vec4 row1 = vec4(0.0, 1.0, 0.0, 0.0);
+		vec4 row2 = vec4(0.0, 0.0, 1.0, 0.0);
+		float multimesh_scale = 1.0;
+		if (is_multimesh) {
 			uint base = (job.multimesh_instance + push_constant.multimesh_offset) * push_constant.multimesh_stride;
-			vec4 row0 = multimesh.data[base];
-			vec4 row1 = multimesh.data[base + 1u];
-			vec4 row2 = multimesh.data[base + 2u];
-			vec4 lc = vec4(local_center, 1.0);
-			local_center = vec3(dot(row0, lc), dot(row1, lc), dot(row2, lc));
+			row0 = multimesh.data[base];
+			row1 = multimesh.data[base + 1u];
+			row2 = multimesh.data[base + 2u];
 			vec3 mx = vec3(row0.x, row1.x, row2.x);
 			vec3 my = vec3(row0.y, row1.y, row2.y);
 			vec3 mz = vec3(row0.z, row1.z, row2.z);
 			vec3 lengths = vec3(length(mx), length(my), length(mz));
-			local_radius *= max(max(lengths.x, lengths.y), lengths.z);
+			multimesh_scale = max(max(lengths.x, lengths.y), lengths.z);
 			// Normal cones need a rotation with a uniform scale.
 			bool uniform_scale = all(lessThan(abs(lengths - lengths.x), vec3(lengths.x * 1e-3))) && dot(cross(mx, my), mz) > 0.0;
 			cone_valid = cone_valid && uniform_scale;
 			cone.xyz = mx * cone.x + my * cone.y + mz * cone.z;
 		}
-		local_radius += job.margin;
 
 		mat3x4 xform = instances.data[job.instance_index].transform;
-		vec4 c = vec4(local_center, 1.0);
-		vec3 center = vec3(dot(xform[0], c), dot(xform[1], c), dot(xform[2], c));
 		// Rows of the transform are stored, the columns of the basis are its scale.
 		vec3 basis_x = vec3(xform[0].x, xform[1].x, xform[2].x);
 		vec3 basis_y = vec3(xform[0].y, xform[1].y, xform[2].y);
 		vec3 basis_z = vec3(xform[0].z, xform[1].z, xform[2].z);
 		float scale = sqrt(max(max(dot(basis_x, basis_x), dot(basis_y, basis_y)), dot(basis_z, basis_z)));
-		float radius = local_radius * scale;
+
+#define TO_WORLD(m_point) to_world(m_point, is_multimesh, row0, row1, row2, xform)
+
+		// The bounds grown by the extra cull margin of the instance (in the space of the instance).
+		vec3 center = TO_WORLD(meshlet.sphere.xyz);
+		float radius = (meshlet.sphere.w * multimesh_scale + job.margin) * scale;
 
 #ifdef MODE_EARLY
-		visible = true;
-		for (uint i = 0; i < 6; i++) {
-			if (dot(params.frustum_planes[i].xyz, center) - params.frustum_planes[i].w > radius) {
-				visible = false;
+		// The late pass only tests the meshlets the early pass remembered, which were selected.
+		if ((job.count_and_flags & JOB_FLAG_CLUSTER_LOD) != 0u) {
+			// Drawn if its error is small enough on screen, and the error of its parents isn't. Both groups are seen at
+			// the distance of their bounds (as the error can be anywhere in them). The clusters made from a group, and those
+			// it was made from, test the same bounds and error: either the ones or the others are drawn.
+			float error_scale = max(scale * multimesh_scale * job.lod_bias, 1e-6);
+			float lod_distance = 1.0;
+			float parent_distance = 1.0;
+			if ((params.flags & FLAG_ORTHOGONAL) == 0u) {
+				lod_distance = max(distance(TO_WORLD(meshlet.lod_sphere.xyz), params.camera_position.xyz) - meshlet.lod_sphere.w * multimesh_scale * scale, 1e-4);
+				parent_distance = max(distance(TO_WORLD(meshlet.parent_sphere.xyz), params.camera_position.xyz) - meshlet.parent_sphere.w * multimesh_scale * scale, 1e-4);
+			}
+			lod_selected = meshlet.lod_error * error_scale <= lod_distance * params.lod_error_scale && meshlet.parent_error * error_scale > parent_distance * params.lod_error_scale;
+			if (!lod_selected && (params.flags & FLAG_STATS) != 0u) {
+				atomicAdd(state.data[STATE_LOD_SKIPPED], 1u);
+			}
+		}
+
+		visible = lod_selected;
+		if (!lod_selected) {
+			// Not counted as culled.
+		} else {
+			for (uint i = 0; i < 6; i++) {
+				if (dot(params.frustum_planes[i].xyz, center) - params.frustum_planes[i].w > radius) {
+					visible = false;
+				}
 			}
 		}
 
 		if (!visible) {
-			if ((params.flags & FLAG_STATS) != 0u) {
+			if (lod_selected && (params.flags & FLAG_STATS) != 0u) {
 				atomicAdd(state.data[STATE_CULLED_FRUSTUM], 1u);
 			}
 		} else if (cone_valid) {
@@ -419,8 +473,12 @@ void main() {
 			out_indices.data[dst + i] = read_index(src + i, index_16);
 		}
 		if ((params.flags & FLAG_DEBUG_IDS) != 0u) {
+			uint id = (job.meshlet_offset + m) & DEBUG_ID_MESHLET_MASK;
+			if ((job.count_and_flags & JOB_FLAG_CLUSTER_LOD) != 0u) {
+				id |= DEBUG_ID_CLUSTER_LOD | (min(meshlets.data[job.meshlet_offset + m].lod_level, 31u) << DEBUG_ID_LEVEL_SHIFT);
+			}
 			for (uint i = t; i < n / 3u; i += CHUNK_SIZE) {
-				out_meshlet_ids.data[dst / 3u + i] = job.meshlet_offset + m;
+				out_meshlet_ids.data[dst / 3u + i] = id;
 			}
 		}
 	}

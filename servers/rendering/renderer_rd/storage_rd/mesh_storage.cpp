@@ -35,6 +35,8 @@
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
 
+#include <cfloat>
+
 using namespace RendererRD;
 
 MeshStorage *MeshStorage::singleton = nullptr;
@@ -212,8 +214,9 @@ MeshStorage::~MeshStorage() {
 
 /* MESHLETS */
 
-void MeshStorage::set_meshlets_enabled(bool p_enable, uint32_t p_min_triangles) {
+void MeshStorage::set_meshlets_enabled(bool p_enable, uint32_t p_min_triangles, bool p_cluster_lod) {
 	meshlets_enabled = p_enable && MeshletBuilder::is_available();
+	cluster_lod_enabled = meshlets_enabled && p_cluster_lod && MeshletBuilder::build_cluster_lod_func != nullptr;
 	meshlet_min_triangles = MAX(p_min_triangles, 1u);
 
 	// Every device can bind storage buffers of at least 128 MiB.
@@ -364,6 +367,93 @@ void MeshStorage::_meshlet_pool_free(MeshletPool &p_pool, uint32_t p_offset, uin
 	}
 }
 
+void MeshStorage::_mesh_surface_build_cluster_lod(const RenderingServerTypes::SurfaceData &p_data, const LocalVector<uint32_t> &p_indices, const LocalVector<float> &p_positions, LocalVector<uint32_t> &r_indices, LocalVector<MeshletBuilder::ClusterLOD> &r_clusters) {
+	// Like the LODs made on import, normals and colors guide the simplification (so it keeps the shading, and painted
+	// details), and their changes count in the error.
+	LocalVector<float> attributes;
+	float weights[6] = {};
+	uint32_t attribute_count = 0;
+	PackedVector3Array normals;
+	PackedColorArray colors;
+	if (p_data.format & (RSE::ARRAY_FORMAT_NORMAL | RSE::ARRAY_FORMAT_COLOR)) {
+		const Array arrays = RenderingServer::get_singleton()->mesh_create_arrays_from_surface_data(p_data);
+		if (arrays.size() == RSE::ARRAY_MAX) {
+			if (arrays[RSE::ARRAY_NORMAL].get_type() == Variant::PACKED_VECTOR3_ARRAY) {
+				normals = arrays[RSE::ARRAY_NORMAL];
+			}
+			if (arrays[RSE::ARRAY_COLOR].get_type() == Variant::PACKED_COLOR_ARRAY) {
+				colors = arrays[RSE::ARRAY_COLOR];
+			}
+		}
+	}
+	const bool has_normals = normals.size() == int(p_data.vertex_count);
+	const bool has_colors = colors.size() == int(p_data.vertex_count);
+	if (has_normals) {
+		weights[attribute_count++] = 1.0f;
+		weights[attribute_count++] = 1.0f;
+		weights[attribute_count++] = 1.0f;
+	}
+	if (has_colors) {
+		weights[attribute_count++] = 1.0f;
+		weights[attribute_count++] = 1.0f;
+		weights[attribute_count++] = 1.0f;
+	}
+	if (attribute_count) {
+		attributes.resize(p_data.vertex_count * attribute_count);
+		for (uint32_t i = 0; i < p_data.vertex_count; i++) {
+			float *w = &attributes[i * attribute_count];
+			if (has_normals) {
+				const Vector3 n = normals[i];
+				*w++ = n.x;
+				*w++ = n.y;
+				*w++ = n.z;
+			}
+			if (has_colors) {
+				const Color c = colors[i];
+				*w++ = c.r;
+				*w++ = c.g;
+				*w++ = c.b;
+			}
+		}
+	}
+
+	MeshletBuilder::build_cluster_lod_func(p_indices.ptr(), p_indices.size(), p_positions.ptr(), p_data.vertex_count, attribute_count ? attributes.ptr() : nullptr, weights, attribute_count, 64, 124, r_indices, r_clusters);
+}
+
+void MeshStorage::mesh_surface_get_cluster_lod_range(void *p_surface, float p_max_error, float p_min_error, uint32_t &r_from, uint32_t &r_to) const {
+	const Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+	const Mesh::Surface::ClusterLOD *cluster_lod = s->cluster_lod;
+	r_from = 0;
+	r_to = 0;
+	ERR_FAIL_NULL(cluster_lod);
+	// Drawn when the error is small enough: the errors increase, up to the first that's too large.
+	const LocalVector<float> &errors = cluster_lod->lod_errors;
+	uint32_t lo = 0;
+	uint32_t hi = errors.size();
+	while (lo < hi) {
+		const uint32_t mid = (lo + hi) / 2;
+		if (errors[mid] <= p_max_error) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	r_to = lo;
+	// Refined when the parent's error is small enough: the largest parent error so far increases, from the first larger.
+	const LocalVector<float> &parents = cluster_lod->parent_error_max;
+	lo = 0;
+	hi = parents.size();
+	while (lo < hi) {
+		const uint32_t mid = (lo + hi) / 2;
+		if (parents[mid] <= p_min_error) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	r_from = MIN(lo, r_to);
+}
+
 bool MeshStorage::_mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_data, bool p_index_16) {
 	if (!meshlets_enabled || p_data.primitive != RSE::PRIMITIVE_TRIANGLES || p_data.vertex_count == 0 || p_data.index_count < 3) {
 		return false;
@@ -405,6 +495,15 @@ bool MeshStorage::_mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_su
 	lod_indices.resize(lod_total);
 	lod_meshlets.resize(lod_total);
 
+	// LOD 0 can be split into a cluster LOD hierarchy instead (see MeshletBuilder::ClusterLOD): its level 0 is the same as
+	// the meshlets of LOD 0, its coarser clusters follow them.
+	LocalVector<uint32_t> cluster_indices;
+	LocalVector<MeshletBuilder::ClusterLOD> clusters;
+	LocalVector<uint32_t> level_0_order; // The clusters of level 0 (LOD 0), by increasing parent error.
+	LocalVector<uint32_t> coarse_order; // The coarser clusters, by increasing error.
+	uint32_t level_0_count = 0;
+	uint32_t coarse_index_total = 0;
+
 	uint32_t index_total = 0;
 	uint32_t meshlet_total = 0;
 	for (uint32_t l = 0; l < lod_total; l++) {
@@ -421,8 +520,48 @@ bool MeshStorage::_mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_su
 			memcpy(indices.ptr(), data.ptr(), count * sizeof(uint32_t));
 		}
 
-		// Small meshlets: they are culled on their own, the triangles of the visible ones are then copied together.
-		MeshletBuilder::build_func(indices.ptr(), count - count % 3, positions.ptr(), p_data.vertex_count, 64, 124, lod_meshlets[l]);
+		if (l == 0 && cluster_lod_enabled && count / 3 >= CLUSTER_LOD_MIN_TRIANGLES) {
+			_mesh_surface_build_cluster_lod(p_data, indices, positions, cluster_indices, clusters);
+			memcpy(indices.ptr(), cluster_indices.ptr(), count * sizeof(uint32_t));
+			// Level 0 by increasing parent error, then the coarser clusters by increasing error: the clusters that can be
+			// drawn from a distance range are then a range (see mesh_surface_get_cluster_lod_range()).
+			while (level_0_count < clusters.size() && clusters[level_0_count].level == 0) {
+				level_0_order.push_back(level_0_count++);
+			}
+			for (uint32_t i = level_0_count; i < clusters.size(); i++) {
+				coarse_order.push_back(i);
+			}
+			struct ByError {
+				const LocalVector<MeshletBuilder::ClusterLOD> *clusters;
+				bool parent = false;
+				bool operator()(uint32_t a, uint32_t b) const {
+					const MeshletBuilder::ClusterLOD &ca = (*clusters)[a];
+					const MeshletBuilder::ClusterLOD &cb = (*clusters)[b];
+					const float ea = parent ? ca.parent_error : ca.lod_error;
+					const float eb = parent ? cb.parent_error : cb.lod_error;
+					if (ea != eb) {
+						return ea < eb;
+					}
+					return ca.level != cb.level ? ca.level < cb.level : a < b;
+				}
+			};
+			SortArray<uint32_t, ByError> sorter;
+			sorter.compare.clusters = &clusters;
+			sorter.compare.parent = true;
+			sorter.sort(level_0_order.ptr(), level_0_order.size());
+			sorter.compare.parent = false;
+			sorter.sort(coarse_order.ptr(), coarse_order.size());
+			for (uint32_t i : level_0_order) {
+				lod_meshlets[0].push_back(clusters[i].meshlet);
+			}
+			const uint32_t coarse_indices = cluster_indices.size() - count;
+			coarse_index_total = p_index_16 ? ((coarse_indices + 1) & ~1u) : coarse_indices;
+			index_total += coarse_index_total;
+			meshlet_total += coarse_order.size();
+		} else {
+			// Small meshlets: they are culled on their own, the triangles of the visible ones are then copied together.
+			MeshletBuilder::build_func(indices.ptr(), count - count % 3, positions.ptr(), p_data.vertex_count, 64, 124, lod_meshlets[l]);
+		}
 
 		// 16-bit pool offsets are kept on 32-bit words.
 		index_total += p_index_16 ? ((count + 1) & ~1u) : count;
@@ -456,6 +595,27 @@ bool MeshStorage::_mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_su
 	LocalVector<MeshletData> meshlet_data;
 	meshlet_data.resize(meshlet_total);
 
+	auto write_meshlet = [](MeshletData &r_dst, const MeshletBuilder::Meshlet &p_src, uint32_t p_first_index, const MeshletBuilder::ClusterLOD *p_cluster) {
+		r_dst.center[0] = p_src.center[0];
+		r_dst.center[1] = p_src.center[1];
+		r_dst.center[2] = p_src.center[2];
+		r_dst.radius = p_src.radius;
+		r_dst.cone = uint32_t(uint8_t(p_src.cone_axis[0])) | (uint32_t(uint8_t(p_src.cone_axis[1])) << 8) | (uint32_t(uint8_t(p_src.cone_axis[2])) << 16) | (uint32_t(uint8_t(p_src.cone_cutoff)) << 24);
+		r_dst.first_index = p_first_index;
+		r_dst.index_count = p_src.index_count;
+		for (int k = 0; k < 3; k++) {
+			r_dst.lod_center[k] = p_cluster ? p_cluster->lod_center[k] : p_src.center[k];
+			r_dst.parent_center[k] = p_cluster ? p_cluster->parent_center[k] : p_src.center[k];
+		}
+		r_dst.lod_radius = p_cluster ? p_cluster->lod_radius : p_src.radius;
+		r_dst.parent_radius = p_cluster ? p_cluster->parent_radius : p_src.radius;
+		r_dst.lod_error = p_cluster ? p_cluster->lod_error : 0.0f;
+		r_dst.parent_error = p_cluster ? p_cluster->parent_error : FLT_MAX;
+		r_dst.lod_level = p_cluster ? p_cluster->level : 0;
+		r_dst.pad[0] = 0;
+		r_dst.pad[1] = 0;
+	};
+
 	uint32_t lod_index_offset = index_offset;
 	uint32_t lod_meshlet_offset = meshlet_offset;
 	for (uint32_t l = 0; l < lod_total; l++) {
@@ -485,21 +645,68 @@ bool MeshStorage::_mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_su
 			rd->buffer_update(index_pool.buffer, lod_index_offset * index_pool.element_size, bytes.size(), bytes.ptr());
 		}
 
+		const bool hierarchy = l == 0 && !coarse_order.is_empty();
 		for (uint32_t m = 0; m < lod_meshlets[l].size(); m++) {
-			const MeshletBuilder::Meshlet &src = lod_meshlets[l][m];
-			MeshletData &dst = meshlet_data[lod_meshlet_offset - meshlet_offset + m];
-			dst.center[0] = src.center[0];
-			dst.center[1] = src.center[1];
-			dst.center[2] = src.center[2];
-			dst.radius = src.radius;
-			dst.cone = uint32_t(uint8_t(src.cone_axis[0])) | (uint32_t(uint8_t(src.cone_axis[1])) << 8) | (uint32_t(uint8_t(src.cone_axis[2])) << 16) | (uint32_t(uint8_t(src.cone_cutoff)) << 24);
-			dst.first_index = lod_index_offset + src.first_index;
-			dst.index_count = src.index_count;
-			dst.pad = 0;
+			write_meshlet(meshlet_data[lod_meshlet_offset - meshlet_offset + m], lod_meshlets[l][m], lod_index_offset + lod_meshlets[l][m].first_index, hierarchy ? &clusters[level_0_order[m]] : nullptr);
 		}
 
 		lod_index_offset += p_index_16 ? ((count + 1) & ~1u) : count;
 		lod_meshlet_offset += lod_meshlets[l].size();
+
+		if (hierarchy) {
+			// The coarser clusters of the hierarchy, after LOD 0.
+			const uint32_t coarse_indices = cluster_indices.size() - count;
+			Vector<uint8_t> bytes;
+			if (p_index_16) {
+				bytes.resize(coarse_index_total * sizeof(uint16_t));
+				uint16_t *w = reinterpret_cast<uint16_t *>(bytes.ptrw());
+				for (uint32_t i = 0; i < coarse_indices; i++) {
+					w[i] = cluster_indices[count + i];
+				}
+				if (coarse_index_total != coarse_indices) {
+					w[coarse_indices] = 0;
+				}
+			} else {
+				bytes.resize(coarse_indices * sizeof(uint32_t));
+				memcpy(bytes.ptrw(), cluster_indices.ptr() + count, bytes.size());
+			}
+			if (bytes.size()) {
+				rd->buffer_update(index_pool.buffer, lod_index_offset * index_pool.element_size, bytes.size(), bytes.ptr());
+			}
+
+			Mesh::Surface::ClusterLOD *cluster_lod = memnew(Mesh::Surface::ClusterLOD);
+			cluster_lod->meshlet_offset = p_surface->meshlet_lods[0].meshlet_offset;
+			cluster_lod->meshlet_count = level_0_count + coarse_order.size();
+			cluster_lod->lod_errors.resize(cluster_lod->meshlet_count);
+			cluster_lod->parent_error_max.resize(cluster_lod->meshlet_count);
+			float parent_error_max = 0.0f;
+			AABB bounds;
+			bool bounds_set = false;
+			auto add_sphere = [&](const float *p_center, float p_radius) {
+				const AABB sphere(Vector3(p_center[0], p_center[1], p_center[2]) - Vector3(p_radius, p_radius, p_radius), Vector3(p_radius, p_radius, p_radius) * 2.0f);
+				bounds = bounds_set ? bounds.merge(sphere) : sphere;
+				bounds_set = true;
+			};
+			for (uint32_t i = 0; i < cluster_lod->meshlet_count; i++) {
+				const MeshletBuilder::ClusterLOD &cluster = clusters[i < level_0_count ? level_0_order[i] : coarse_order[i - level_0_count]];
+				if (i >= level_0_count) {
+					write_meshlet(meshlet_data[lod_meshlet_offset - meshlet_offset + (i - level_0_count)], cluster.meshlet, lod_index_offset + cluster.meshlet.first_index - count, &cluster);
+				}
+				cluster_lod->lod_errors[i] = cluster.lod_error;
+				parent_error_max = MAX(parent_error_max, cluster.parent_error);
+				cluster_lod->parent_error_max[i] = parent_error_max;
+				cluster_lod->levels = MAX(cluster_lod->levels, cluster.level + 1);
+				add_sphere(cluster.lod_center, cluster.lod_radius);
+				if (cluster.parent_error < FLT_MAX) {
+					add_sphere(cluster.parent_center, cluster.parent_radius);
+				}
+			}
+			cluster_lod->bounds = bounds;
+			p_surface->cluster_lod = cluster_lod;
+
+			lod_index_offset += coarse_index_total;
+			lod_meshlet_offset += coarse_order.size();
+		}
 	}
 
 	if (meshlet_total) {
@@ -896,6 +1103,9 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 		_meshlet_pool_free(meshlet_index_pools[s.meshlet_index_pool], s.meshlet_index_range[0], s.meshlet_index_range[1]);
 		_meshlet_pool_free(meshlet_data_pool, s.meshlet_data_range[0], s.meshlet_data_range[1]);
 		memdelete_arr(s.meshlet_lods);
+		if (s.cluster_lod) {
+			memdelete(s.cluster_lod);
+		}
 		meshlet_surfaces.erase(&s);
 	} else {
 		if (s.index_buffer.is_valid()) {

@@ -334,12 +334,14 @@ private:
 		uint32_t phase_stride;
 		float margin; // Added to the radius of the meshlets, for shaders that move vertices (extra cull margin).
 		uint32_t multimesh_instance;
+		float lod_bias; // Of the instance, for cluster LOD.
 	};
 
 	enum {
 		MESHLET_JOB_FLAG_INDEX_16 = 1 << 8,
 		MESHLET_JOB_FLAG_CONE_CULL = 1 << 9,
 		MESHLET_JOB_FLAG_MULTIMESH = 1 << 10,
+		MESHLET_JOB_FLAG_CLUSTER_LOD = 1 << 11, // The meshlets are part of a cluster LOD hierarchy: draw the right level.
 	};
 
 	// A range of jobs culled by one dispatch: the jobs of a render list that aren't in a multimesh, or the jobs of one
@@ -365,7 +367,9 @@ private:
 		uint32_t hzb_level_count;
 		uint32_t flags;
 		uint32_t index_capacity;
-		uint32_t pad[3];
+		// Cluster LOD: the largest error drawn at a distance of 1 (or anywhere, orthogonal), from the mesh LOD threshold.
+		float lod_error_scale;
+		uint32_t pad[2];
 	};
 
 	enum {
@@ -390,6 +394,7 @@ private:
 		MESHLET_STATE_INSTANCES_CULLED_FRUSTUM,
 		MESHLET_STATE_INSTANCES_OCCLUDED_EARLY,
 		MESHLET_STATE_INSTANCES_OCCLUDED_LATE,
+		MESHLET_STATE_LOD_SKIPPED, // Meshlets of a cluster LOD hierarchy, at another level.
 		MESHLET_STATE_MAX,
 	};
 
@@ -425,6 +430,12 @@ private:
 
 		// Instance culling.
 		bool instance_culling_enabled = true;
+		bool cluster_lod_enabled = true;
+		// Of this frame, for cluster LOD (see _setup_meshlet_groups()).
+		Vector3 lod_camera_position;
+		float lod_error_scale = 0.0; // See MeshletCullParams.
+		bool lod_orthogonal = false;
+		uint64_t lod_meshlets_tested = 0;
 		InstanceCullShaderRD instance_shader;
 		RID instance_shader_version;
 		RID instance_pipelines[2]; // Early, late.
@@ -1063,6 +1074,9 @@ private:
 			elements.push_back(p_element);
 		}
 	};
+
+	// Cluster LOD: the meshlets of the hierarchy of an element that its instances (and its repeats) can draw.
+	bool _get_cluster_lod_meshlets(const RenderList &p_list, uint32_t p_element, uint32_t p_elements, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count) const;
 
 	RenderList render_list[RENDER_LIST_MAX];
 

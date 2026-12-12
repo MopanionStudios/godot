@@ -2494,7 +2494,8 @@ void RenderForwardClustered::_meshlet_init() {
 		return;
 	}
 
-	mesh_storage->set_meshlets_enabled(true, uint32_t(int(GLOBAL_GET("rendering/meshlets/min_triangles"))));
+	meshlets.cluster_lod_enabled = GLOBAL_GET("rendering/meshlets/cluster_lod");
+	mesh_storage->set_meshlets_enabled(true, uint32_t(int(GLOBAL_GET("rendering/meshlets/min_triangles"))), meshlets.cluster_lod_enabled);
 	if (!mesh_storage->get_meshlets_enabled()) {
 		meshlets.enabled = false;
 		return;
@@ -2642,6 +2643,62 @@ bool RenderForwardClustered::_is_surface_meshlet_eligible(const GeometryInstance
 	return true;
 }
 
+bool RenderForwardClustered::_get_cluster_lod_meshlets(const RenderList &p_list, uint32_t p_element, uint32_t p_elements, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count) const {
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	const GeometryInstanceSurfaceDataCache *surf = p_list.elements[p_element];
+	uint32_t offset = 0;
+	uint32_t count = 0;
+	RendererRD::MeshStorage::MeshletIndexPool pool;
+	AABB bounds;
+	if (!mesh_storage->mesh_surface_get_cluster_lod(surf->surface, offset, count, pool, bounds)) {
+		return false;
+	}
+
+	// Only the meshlets that can be drawn from the distances of the instances (to the bounds of the groups, whose errors
+	// are tested) need to be tested. Not for multimeshes, whose instances can have any scale.
+	uint32_t from = count;
+	uint32_t to = 0;
+	const bool multimesh = surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH;
+	for (uint32_t k = 0; k < p_elements; k++) {
+		const GeometryInstanceForwardClustered *inst = p_list.elements[p_element + k]->owner;
+		if (multimesh || (inst->flags_cache & INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE) || meshlets.lod_error_scale <= 0.0f) {
+			from = 0;
+			to = count;
+			break;
+		}
+		const Transform3D &transform = inst->transform;
+		const float scale = MAX(MAX(transform.basis.get_column(0).length(), transform.basis.get_column(1).length()), transform.basis.get_column(2).length()) * inst->lod_bias;
+		if (scale <= 0.0f) {
+			from = 0;
+			to = count;
+			break;
+		}
+		float near = 1.0f;
+		float far = 1.0f;
+		if (!meshlets.lod_orthogonal) {
+			const AABB world = transform.xform(bounds);
+			const Vector3 camera = meshlets.lod_camera_position;
+			const Vector3 lo = world.position;
+			const Vector3 hi = world.get_end();
+			near = MAX(camera.distance_to(camera.clamp(lo, hi)), 1e-4f);
+			far = Vector3(MAX(Math::abs(camera.x - lo.x), Math::abs(camera.x - hi.x)), MAX(Math::abs(camera.y - lo.y), Math::abs(camera.y - hi.y)), MAX(Math::abs(camera.z - lo.z), Math::abs(camera.z - hi.z))).length();
+		}
+		// With some room for the precision of the culling pass.
+		uint32_t instance_from = 0;
+		uint32_t instance_to = 0;
+		mesh_storage->mesh_surface_get_cluster_lod_range(surf->surface, far * meshlets.lod_error_scale / scale * 1.01f, near * meshlets.lod_error_scale / scale * 0.99f, instance_from, instance_to);
+		from = MIN(from, instance_from);
+		to = MAX(to, instance_to);
+	}
+	if (from >= to) {
+		from = 0;
+		to = count;
+	}
+	r_meshlet_offset = offset + from;
+	r_meshlet_count = to - from;
+	return true;
+}
+
 void RenderForwardClustered::_setup_meshlet_groups(RenderListType p_render_list, uint32_t p_element_count) {
 	RenderList &rl = render_list[p_render_list];
 	rl.meshlet_group.clear();
@@ -2703,7 +2760,12 @@ void RenderForwardClustered::_setup_meshlet_groups(RenderListType p_render_list,
 		}
 		const bool multimesh = c.flags & MESHLET_JOB_FLAG_MULTIMESH;
 		const uint32_t instances = multimesh ? surf->owner->instance_count : MAX(info.repeat, 1u);
-		const uint32_t index_count = mesh_storage->mesh_surface_get_lod_index_count(surf->surface, info.lod_index);
+		uint32_t index_count = mesh_storage->mesh_surface_get_lod_index_count(surf->surface, info.lod_index);
+		if (meshlets.cluster_lod_enabled && _get_cluster_lod_meshlets(rl, i, multimesh ? 1 : instances, c.meshlet_offset, c.meshlet_count)) {
+			// The culling pass picks the level of every part, the visible triangles are at most those of LOD 0.
+			c.flags |= MESHLET_JOB_FLAG_CLUSTER_LOD;
+			index_count = mesh_storage->mesh_surface_get_lod_index_count(surf->surface, 0);
+		}
 		c.triangles = index_count / 3;
 		c.worst_case = uint64_t(index_count) * instances;
 		candidates.push_back(c);
@@ -2801,10 +2863,14 @@ void RenderForwardClustered::_setup_meshlet_groups(RenderListType p_render_list,
 				job.phase_stride = phase_stride;
 				job.margin = margin;
 				job.multimesh_instance = multimesh ? k : 0;
+				job.lod_bias = (multimesh ? surf->owner : rl.elements[i + k]->owner)->lod_bias;
 				meshlets.jobs.push_back(job);
 			}
 		}
 		dispatch->job_count += instances * group.chunks;
+		if (flags & MESHLET_JOB_FLAG_CLUSTER_LOD) {
+			meshlets.lod_meshlets_tested += uint64_t(meshlet_count) * instances;
+		}
 	}
 
 	// Instance culling: the multimeshes that aren't culled with meshlets (their mesh is too small, or didn't fit) are
@@ -3046,6 +3112,7 @@ void RenderForwardClustered::_meshlet_cull(const RenderDataRD *p_render_data, bo
 		params.hzb_levels[i][3] = 0;
 	}
 	params.index_capacity = meshlets.index_capacity;
+	params.lod_error_scale = meshlets.lod_error_scale;
 
 	rd->buffer_update(meshlets.params_buffers[p_late ? 1 : 0], 0, sizeof(MeshletCullParams), &params);
 
@@ -3119,6 +3186,9 @@ void RenderForwardClustered::_meshlet_cull(const RenderDataRD *p_render_data, bo
 			print_line(vformat("Meshlets: %d meshlets in %d chunks (%d draws). Visible: %d early, %d late. Culled: %d frustum, %d backface, %d occluded (%d tested late). Triangles drawn: %d of %d.%s",
 					meshlet_total, meshlets.jobs.size(), meshlets.command_count, st[MESHLET_STATE_VISIBLE_EARLY], st[MESHLET_STATE_VISIBLE_LATE], st[MESHLET_STATE_CULLED_FRUSTUM], st[MESHLET_STATE_CULLED_CONE], st[MESHLET_STATE_OCCLUDED_LATE], st[MESHLET_STATE_OCCLUDED_EARLY],
 					st[MESHLET_STATE_INDEX_COUNT] / 3, meshlets.index_count / 3, st[MESHLET_STATE_OVERFLOW] ? " OVERFLOW!" : ""));
+			if (meshlets.lod_meshlets_tested) {
+				print_line(vformat("Cluster LOD: %d meshlets tested, %d at another level.", meshlets.lod_meshlets_tested, st[MESHLET_STATE_LOD_SKIPPED]));
+			}
 			if (!meshlets.instance_jobs.is_empty()) {
 				print_line(vformat("Instance culling: %d instances in %d multimeshes. Visible: %d early, %d late. Culled: %d frustum, %d occluded (%d tested late).",
 						meshlets.instance_pending_bits, meshlets.instance_jobs.size(), st[MESHLET_STATE_INSTANCES_VISIBLE_EARLY], st[MESHLET_STATE_INSTANCES_VISIBLE_LATE], st[MESHLET_STATE_INSTANCES_CULLED_FRUSTUM], st[MESHLET_STATE_INSTANCES_OCCLUDED_LATE], st[MESHLET_STATE_INSTANCES_OCCLUDED_EARLY]));
@@ -3441,6 +3511,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Meshlet culling is only used for the main view of the scene (see _setup_meshlet_groups()).
 	meshlets.collecting = meshlets.enabled && rb_data.is_valid() && !is_reflection_probe && !is_multiview && p_render_data->scene_data->view_count == 1;
 	meshlets.reverse_cull = reverse_cull;
+	// Cluster LOD: the same threshold as the LODs of meshes (see mesh_surface_get_lod()).
+	meshlets.lod_camera_position = p_render_data->scene_data->main_cam_transform.origin;
+	meshlets.lod_orthogonal = p_render_data->scene_data->cam_orthogonal;
+	meshlets.lod_error_scale = p_render_data->scene_data->lod_distance_multiplier * p_render_data->scene_data->screen_mesh_lod_threshold;
+	meshlets.lod_meshlets_tested = 0;
 	meshlets.jobs.clear();
 	meshlets.dispatches.clear();
 	meshlets.command_count = 0;

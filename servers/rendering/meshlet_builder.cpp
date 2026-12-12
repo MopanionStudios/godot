@@ -31,3 +31,4 @@
 #include "meshlet_builder.h"
 
 MeshletBuilder::BuildFunc MeshletBuilder::build_func = nullptr;
+MeshletBuilder::BuildClusterLODFunc MeshletBuilder::build_cluster_lod_func = nullptr;

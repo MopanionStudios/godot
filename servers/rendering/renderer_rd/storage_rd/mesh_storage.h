@@ -34,6 +34,7 @@
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
+#include "servers/rendering/meshlet_builder.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/shaders/skeleton.glsl.gen.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -81,9 +82,19 @@ public:
 		uint32_t cone; // Axis (xyz) and cutoff (w), as snorm8. A cutoff of 127 means it can't be backface culled.
 		uint32_t first_index; // Position of the first index in the surface's index pool.
 		uint32_t index_count;
-		uint32_t pad;
+		uint32_t lod_level; // Level in the cluster LOD hierarchy (0: full detail).
+		// Cluster LOD (see MeshletBuilder::ClusterLOD): bounds of the group the meshlet was made from, and of the group it
+		// belongs to, with their errors. Meshlets that aren't part of a hierarchy have an error of 0 and a parent error of
+		// FLT_MAX (always drawn).
+		float lod_center[3];
+		float lod_radius;
+		float parent_center[3];
+		float parent_radius;
+		float lod_error;
+		float parent_error;
+		uint32_t pad[2];
 	};
-	static_assert(sizeof(MeshletData) == 32);
+	static_assert(sizeof(MeshletData) == 80);
 
 	enum MeshletIndexPool {
 		MESHLET_INDEX_POOL_16,
@@ -109,6 +120,7 @@ private:
 	};
 
 	bool meshlets_enabled = false;
+	bool cluster_lod_enabled = false;
 	uint32_t meshlet_min_triangles = 256;
 	uint64_t meshlet_pool_max_bytes = 0;
 	MeshletPool meshlet_index_pools[MESHLET_INDEX_POOL_MAX];
@@ -212,6 +224,17 @@ private:
 				uint32_t meshlet_count = 0;
 			};
 			MeshletLOD *meshlet_lods = nullptr; // lod_count + 1 entries.
+			// Cluster LOD hierarchy (see MeshletBuilder::ClusterLOD), when built: its meshlets start with those of LOD 0,
+			// followed by the coarser ones, sorted by their error (so the meshlets that can be drawn at a distance are a range).
+			struct ClusterLOD {
+				uint32_t meshlet_offset = 0; // In the meshlet pool.
+				uint32_t meshlet_count = 0;
+				uint32_t levels = 0;
+				AABB bounds; // Mesh space, encloses the bounds of every group (used for their errors).
+				LocalVector<float> lod_errors; // Per meshlet, increasing.
+				LocalVector<float> parent_error_max; // Per meshlet, the largest parent error up to it.
+			};
+			ClusterLOD *cluster_lod = nullptr;
 			MeshletIndexPool meshlet_index_pool = MESHLET_INDEX_POOL_16;
 			uint32_t meshlet_index_range[2] = {}; // Offset and size of all the indices of the surface in the pool.
 			uint32_t meshlet_data_range[2] = {}; // Offset and size of all the meshlets of the surface in the pool.
@@ -247,6 +270,7 @@ private:
 	// Surfaces whose indices are in a meshlet pool.
 	HashSet<Mesh::Surface *> meshlet_surfaces;
 	bool _mesh_surface_build_meshlets(Mesh *p_mesh, Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_data, bool p_index_16);
+	void _mesh_surface_build_cluster_lod(const RenderingServerTypes::SurfaceData &p_data, const LocalVector<uint32_t> &p_indices, const LocalVector<float> &p_positions, LocalVector<uint32_t> &r_indices, LocalVector<MeshletBuilder::ClusterLOD> &r_clusters);
 
 	/* Mesh Instance API */
 
@@ -637,18 +661,38 @@ public:
 		return r_meshlet_count > 0;
 	}
 
+	// The cluster LOD hierarchy of a surface (see MeshletBuilder::ClusterLOD). Returns false if it has none.
+	_FORCE_INLINE_ bool mesh_surface_get_cluster_lod(void *p_surface, uint32_t &r_meshlet_offset, uint32_t &r_meshlet_count, MeshletIndexPool &r_index_pool, AABB &r_bounds) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		if (!s->cluster_lod) {
+			return false;
+		}
+		r_meshlet_offset = s->cluster_lod->meshlet_offset;
+		r_meshlet_count = s->cluster_lod->meshlet_count;
+		r_index_pool = s->meshlet_index_pool;
+		r_bounds = s->cluster_lod->bounds;
+		return true;
+	}
+
+	// The range of the meshlets of a cluster LOD hierarchy (relative to its first) that can be drawn when the errors of the
+	// groups (mesh space) must be at most p_max_error to be drawn, and over p_min_error to be refined: the others have a
+	// larger error, or a parent with a smaller one.
+	void mesh_surface_get_cluster_lod_range(void *p_surface, float p_max_error, float p_min_error, uint32_t &r_from, uint32_t &r_to) const;
+
 	_FORCE_INLINE_ bool mesh_surface_has_meshlets(void *p_surface) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->meshlet_lods != nullptr;
 	}
 
 	// Splits the surfaces created from now on into meshlets (see MeshletBuilder), when they have enough triangles.
-	void set_meshlets_enabled(bool p_enable, uint32_t p_min_triangles);
+	void set_meshlets_enabled(bool p_enable, uint32_t p_min_triangles, bool p_cluster_lod);
 	bool get_meshlets_enabled() const { return meshlets_enabled; }
 	// Meshes with fewer triangles are culled with meshlets only as MultiMesh instances (their meshlets are built from
 	// MESHLET_MULTIMESH_MIN_TRIANGLES, culling their instances).
 	uint32_t get_meshlet_min_triangles() const { return meshlet_min_triangles; }
 	static constexpr uint32_t MESHLET_MULTIMESH_MIN_TRIANGLES = 64;
+	// Smaller meshes don't get a cluster LOD hierarchy: it would have few levels.
+	static constexpr uint32_t CLUSTER_LOD_MIN_TRIANGLES = 256;
 	// Buffers of the meshlet pools, they change when a pool grows (and get_meshlet_pools_version() is incremented).
 	RID meshlet_get_index_pool(MeshletIndexPool p_pool) const { return meshlet_index_pools[p_pool].buffer; }
 	RID meshlet_get_data_pool() const { return meshlet_data_pool.buffer; }

@@ -3189,9 +3189,19 @@ vec3 meshlet_debug_color(uint p_view) {
 		// Mask: culled with meshlets (green), instance by instance (yellow), or not (red).
 		return meshlet ? vec3(0.2, 0.85, 0.25) : (instance_culled ? vec3(0.95, 0.8, 0.15) : vec3(0.85, 0.2, 0.15));
 	}
-	// LOD: green (full detail), yellow, orange, red, magenta, blue. Darker without meshlets.
-	const vec3 lod_colors[6] = vec3[](vec3(0.2, 0.85, 0.25), vec3(0.9, 0.9, 0.2), vec3(1.0, 0.55, 0.1), vec3(0.95, 0.2, 0.15), vec3(0.85, 0.25, 0.85), vec3(0.25, 0.4, 1.0));
-	return lod_colors[min(draw_call.lod_index, 5u)] * (meshlet ? 1.0 : 0.5);
+	// LOD: green (full detail), yellow, orange, red, magenta, blue, cyan, white. Darker without meshlets. With cluster LOD,
+	// the level of each meshlet (see meshlet_cull.glsl), otherwise the LOD of the mesh.
+	const vec3 lod_colors[8] = vec3[](vec3(0.2, 0.85, 0.25), vec3(0.9, 0.9, 0.2), vec3(1.0, 0.55, 0.1), vec3(0.95, 0.2, 0.15), vec3(0.85, 0.25, 0.85), vec3(0.25, 0.4, 1.0), vec3(0.2, 0.85, 0.9), vec3(0.95));
+	uint lod = draw_call.lod_index;
+	if (meshlet) {
+		uint command = draw_call.meshlet_command_base + draw_instance;
+		uint triangle = meshlet_debug_commands.data[command * 5u + 2u] / 3u + uint(gl_PrimitiveID);
+		uint id = meshlet_debug_ids.data[triangle];
+		if ((id & (1u << 31u)) != 0u) {
+			lod = (id >> 26u) & 31u;
+		}
+	}
+	return lod_colors[min(lod, 7u)] * (meshlet ? 1.0 : 0.5);
 }
 
 #endif // !MODE_RENDER_DEPTH
